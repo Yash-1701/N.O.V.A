@@ -37,6 +37,7 @@ from nova_events import event_bus
 from pc_controller import pc_controller
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
+from wake_listener import match_greeting_reply
 
 load_dotenv()
 
@@ -893,6 +894,34 @@ class AgentRouter:
                     "suggestions": ["Give me a hint", "Stop game"],
                     "actions": actions,
                     "tools": actions,
+                    "message": msg,
+                }
+
+            bare_greeting = match_greeting_reply(text)
+            if bare_greeting and len(re.sub(r"[^\w\s]", "", text).split()) <= 4:
+                msg = event_bus.emit_message(
+                    "assistant",
+                    bare_greeting,
+                    spoken_text=bare_greeting,
+                    tools=[],
+                    suggestions=["Give me my flash briefing", "Play Karan Aujla", "Check smart home status"],
+                    model="greeting",
+                    source=source,
+                )
+                if speak_reply and self.speak_fn:
+                    self.speak_fn(bare_greeting, interrupt=True)
+                else:
+                    event_bus.set_state("idle", "Standing by")
+                return {
+                    "ok": True,
+                    "exit": False,
+                    "spoken_summary": bare_greeting,
+                    "full_markdown": bare_greeting,
+                    "reply": bare_greeting,
+                    "model": "greeting",
+                    "suggestions": ["Give me my flash briefing", "Play Karan Aujla", "Check smart home status"],
+                    "actions": [],
+                    "tools": [],
                     "message": msg,
                 }
 

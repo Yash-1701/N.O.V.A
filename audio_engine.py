@@ -335,6 +335,7 @@ class AudioEngine:
         self._gen_lock = threading.Lock()
         self._generation: int = 0
         self._speaking_event = threading.Event()
+        self._paused_event = threading.Event()
         self._shutdown_event = threading.Event()
         self._tts_thread: Optional[threading.Thread] = None
         self._offline_engine: Any = None
@@ -516,6 +517,7 @@ class AudioEngine:
             self.last_spoken_text = spoken
 
         effective_voice = self._select_effective_voice(spoken)
+        self._paused_event.clear()
         self._speaking_event.set()
         event_bus.set_state("speaking", f"Speaking ({effective_voice})...")
 
@@ -545,6 +547,9 @@ class AudioEngine:
 
                 clock = pygame.time.Clock()
                 while not self._is_cancelled(gen):
+                    if self._paused_event.is_set():
+                        clock.tick(20)
+                        continue
                     with self._mixer_lock:
                         busy = pygame.mixer.get_init() and pygame.mixer.music.get_busy()
                     if not busy:
@@ -554,7 +559,7 @@ class AudioEngine:
                             import ctypes
 
                             if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
-                                self.stop_speaking(silent=True)
+                                self.stop(silent=True)
                                 break
                         except Exception:
                             pass
@@ -570,6 +575,7 @@ class AudioEngine:
             self._safe_mixer_unload()
             self._safe_remove(tmp_path)
             self._current_file = None
+            self._paused_event.clear()
             self._speaking_event.clear()
             if not self._shutdown_event.is_set():
                 if event_bus.state == "speaking":
@@ -600,6 +606,42 @@ class AudioEngine:
 
     def is_speaking(self) -> bool:
         return self._speaking_event.is_set()
+
+    def is_paused(self) -> bool:
+        return self._paused_event.is_set()
+
+    def pause(self) -> bool:
+        if not self._speaking_event.is_set() or self._paused_event.is_set():
+            return False
+        self._paused_event.set()
+        if pygame is not None:
+            with self._mixer_lock:
+                try:
+                    if pygame.mixer.get_init():
+                        pygame.mixer.music.pause()
+                except Exception as exc:
+                    event_bus.log("WARNING", "audio_engine", "mixer pause error", exc)
+        event_bus.log("INFO", "audio_engine", "Speech paused for barge-in.")
+        event_bus.set_state("listening", "Paused — listening...")
+        return True
+
+    def resume(self) -> bool:
+        if not self._speaking_event.is_set() or not self._paused_event.is_set():
+            return False
+        self._paused_event.clear()
+        if pygame is not None:
+            with self._mixer_lock:
+                try:
+                    if pygame.mixer.get_init():
+                        pygame.mixer.music.unpause()
+                except Exception as exc:
+                    event_bus.log("WARNING", "audio_engine", "mixer unpause error", exc)
+        event_bus.log("INFO", "audio_engine", "No barge-in command; resuming speech.")
+        event_bus.set_state("speaking", f"Speaking ({self.voice})...")
+        return True
+
+    def stop(self, silent: bool = False) -> None:
+        self.stop_speaking(silent=silent)
 
     def speak(
         self,
@@ -632,6 +674,7 @@ class AudioEngine:
             self._tts_queue.put((gen, text, save, on_done))
 
     def stop_speaking(self, silent: bool = False) -> None:
+        self._paused_event.clear()
         with self._gen_lock:
             self._generation += 1
         while True:
@@ -651,8 +694,8 @@ class AudioEngine:
                 pass
         self._speaking_event.clear()
         if not silent:
-            event_bus.log("INFO", "audio_engine", "Speech interrupted by user.")
-            if event_bus.state == "speaking":
+            event_bus.log("INFO", "audio_engine", "Speech stopped by user.")
+            if event_bus.state in ("speaking", "listening"):
                 event_bus.set_state("idle", "Speech stopped")
 
     def list_microphones(self, force_refresh: bool = False) -> List[Dict[str, Any]]:

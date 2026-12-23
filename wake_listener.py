@@ -71,8 +71,58 @@ EXIT_WAKE_PATTERNS = (
     "shutdown innova",
 )
 
+_GREETING_REPLIES = (
+    (("good morning nova", "good morning innova", "good morning inova"), "Good morning, Boss."),
+    (("good afternoon nova", "good afternoon innova"), "Good afternoon, Boss."),
+    (("good evening nova", "good evening innova", "good evening inova"), "Good evening, Boss."),
+    (("good night nova", "good night innova", "good night inova"), "Good night, Boss."),
+    (("hello nova", "hello innova", "hello inova", "hi nova", "hi innova", "hi inova"), "Hello, Boss."),
+    (("namaste nova",), "Namaste, Boss."),
+)
+
+def match_greeting_reply(text: str) -> Optional[str]:
+    low = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    low = re.sub(r"\s+", " ", low)
+    for phrases, reply in _GREETING_REPLIES:
+        if any(phrase in low for phrase in phrases):
+            return reply
+    return None
+
+HARD_STOP_PATTERNS = (
+    "stop nova",
+    "nova stop",
+    "stop innova",
+    "stop inova",
+    "stop speaking",
+    "stop talking",
+    "quiet nova",
+    "be quiet",
+    "shut up",
+    "chup ho ja",
+    "chup",
+    "ruko nova",
+    "ruko",
+    "bas karo",
+    "bas",
+)
+
+def match_hard_stop(text: str) -> bool:
+    clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    if not clean:
+        return False
+    if clean == "stop":
+        return True
+    if any(pat in clean for pat in HARD_STOP_PATTERNS):
+        if len(clean.split()) <= 5:
+            return True
+    return False
+
 def _clamp_buffer(seconds: float) -> float:
-    return max(5.0, min(10.0, float(seconds)))
+    return max(2.0, min(3.0, float(seconds)))
+
+def _clamp_barge_in_buffer(seconds: float) -> float:
+    return max(2.0, min(5.0, float(seconds)))
 
 class WakeListener:
 
@@ -83,6 +133,7 @@ class WakeListener:
         on_shutdown: Callable[[], None],
         *,
         post_wake_buffer_s: Optional[float] = None,
+        barge_in_buffer_s: Optional[float] = None,
         session_timeout_s: Optional[float] = None,
         pause_threshold_s: float = 3.0,
         non_speaking_duration_s: float = 1.2,
@@ -93,8 +144,12 @@ class WakeListener:
         self.on_shutdown = on_shutdown
 
         env_buf = os.getenv("NOVA_POST_WAKE_BUFFER_SECONDS", "").strip()
-        raw_buf = post_wake_buffer_s if post_wake_buffer_s is not None else (float(env_buf) if env_buf else 7.0)
+        raw_buf = post_wake_buffer_s if post_wake_buffer_s is not None else (float(env_buf) if env_buf else 2.5)
         self.post_wake_buffer_s: float = _clamp_buffer(raw_buf)
+
+        env_barge = os.getenv("NOVA_BARGE_IN_BUFFER_SECONDS", "").strip()
+        raw_barge = barge_in_buffer_s if barge_in_buffer_s is not None else (float(env_barge) if env_barge else 3.5)
+        self.barge_in_buffer_s: float = _clamp_barge_in_buffer(raw_barge)
 
         env_sess = os.getenv("NOVA_ACTIVE_SESSION_SECONDS", "").strip()
         raw_sess = session_timeout_s if session_timeout_s is not None else (float(env_sess) if env_sess else 600.0)
@@ -385,6 +440,72 @@ class WakeListener:
         if text:
             self._dispatch_command(text, "voice_ptt")
 
+    def _handle_barge_in_transcript(self, text: str, language: str = "") -> bool:
+        clean = text.strip()
+        if not clean:
+            return False
+
+        if self._is_exit_wake(clean):
+            self.audio.stop(silent=True)
+            event_bus.emit_transcript(clean, language=language, final=True)
+            event_bus.log("INFO", "wake_listener", f"Exit phrase during speech: '{clean}'")
+            self.on_shutdown()
+            return True
+
+        if match_hard_stop(clean):
+            event_bus.emit_transcript(clean, language=language, final=True)
+            event_bus.log("INFO", "wake_listener", f"Hard stop barge-in detected: '{clean}'")
+            self.audio.stop(silent=False)
+            self.activate_session(reason="hard_stop")
+            label = f"Active session ({max(1, self.session_remaining_s // 60)}m left)"
+            event_bus.set_state("idle", label)
+            return True
+
+        if self._is_wake(clean):
+            remainder = self._strip_wake_word(clean)
+            if len(remainder) >= 3:
+                event_bus.emit_transcript(remainder, language=language, final=True)
+                event_bus.log("INFO", "wake_listener", f"Barge-in interrupt command: '{remainder}'")
+                self.audio.stop(silent=True)
+                self._dispatch_command(remainder, "voice_barge_in")
+                return True
+
+            event_bus.emit_transcript(clean, language=language, final=True)
+            if not self.audio.pause():
+                return False
+            event_bus.log(
+                "INFO",
+                "wake_listener",
+                f"Speech paused on wake; waiting {self.barge_in_buffer_s:g}s for new command.",
+            )
+            follow = self._listen_tolerant(
+                timeout=self.barge_in_buffer_s,
+                phrase_time_limit=self.phrase_time_limit_s,
+                pause_threshold=self.pause_threshold_s,
+                non_speaking_duration=self.non_speaking_duration_s,
+                ambient_duration=0.0,
+                emit_state=True,
+                emit_transcript_events=True,
+            )
+            if follow.get("ok") and follow.get("text"):
+                cmd_raw = follow["text"].strip()
+                if match_hard_stop(cmd_raw):
+                    event_bus.log("INFO", "wake_listener", f"Hard stop during barge-in pause: '{cmd_raw}'")
+                    self.audio.stop(silent=False)
+                    self.activate_session(reason="hard_stop")
+                    return True
+                cmd_clean = self._strip_wake_word(cmd_raw) if self._is_wake(cmd_raw) else cmd_raw
+                if cmd_clean:
+                    event_bus.log("INFO", "wake_listener", f"New command during barge-in pause: '{cmd_clean}'")
+                    self.audio.stop(silent=True)
+                    self._dispatch_command(cmd_clean, "voice_barge_in")
+                    return True
+
+            self.audio.resume()
+            return True
+
+        return False
+
     def _loop(self) -> None:
         consecutive_errors = 0
         while not self._stop_event.is_set():
@@ -398,8 +519,26 @@ class WakeListener:
             if expired:
                 self.sleep_session(reason="10-minute inactivity timeout")
 
-            if not self._wake_enabled.is_set() or self.audio.is_speaking():
+            if not self._wake_enabled.is_set():
                 time.sleep(0.15)
+                continue
+
+            if self.audio.is_speaking():
+                result = self._listen_tolerant(
+                    timeout=1.4,
+                    phrase_time_limit=3.0,
+                    pause_threshold=0.75,
+                    non_speaking_duration=0.35,
+                    ambient_duration=0.0,
+                    emit_state=False,
+                    emit_transcript_events=False,
+                )
+                if self._ptt_event.is_set():
+                    continue
+                if result.get("ok") and result.get("text"):
+                    self._handle_barge_in_transcript(result["text"], language=result.get("language", ""))
+                else:
+                    time.sleep(0.05)
                 continue
 
             in_active_session = self.session_active
@@ -475,12 +614,19 @@ class WakeListener:
                     self._dispatch_command(remainder, "voice_wake")
                 else:
                     event_bus.emit_transcript(text, language=result.get("language", ""), final=True)
-                    event_bus.log(
-                        "INFO",
-                        "wake_listener",
-                        f"Wake detected; waiting silently for up to {self.post_wake_buffer_s:g}s thinking buffer.",
-                    )
-                    event_bus.set_state("listening", f"Ready — waiting up to {int(self.post_wake_buffer_s)}s...")
+                    greeting = match_greeting_reply(text)
+                    if greeting:
+                        event_bus.log("INFO", "wake_listener", f"Greeting wake detected; replying '{greeting}' before {self.post_wake_buffer_s:g}s buffer.")
+                        self.audio.speak(greeting, save=False, block=True, interrupt=True)
+                        if self._stop_event.is_set():
+                            return
+                    else:
+                        event_bus.log(
+                            "INFO",
+                            "wake_listener",
+                            f"Bare wake detected; waiting silently for up to {self.post_wake_buffer_s:g}s buffer.",
+                        )
+                    event_bus.set_state("listening", f"Ready — waiting up to {self.post_wake_buffer_s:g}s...")
                     follow = self._listen_tolerant(
                         timeout=self.post_wake_buffer_s,
                         phrase_time_limit=self.phrase_time_limit_s,
@@ -496,8 +642,11 @@ class WakeListener:
                         if cmd_clean:
                             self._dispatch_command(cmd_clean, "voice_wake")
                             continue
-                    event_bus.log("INFO", "wake_listener", "Post-wake buffer expired with no command; returning to passive sleep.")
-                    event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
+                    if greeting:
+                        self.activate_session(reason="greeting_wake")
+                    else:
+                        event_bus.log("INFO", "wake_listener", "Post-wake buffer expired with no command; returning to passive sleep.")
+                        event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
 
     def stop(self) -> None:
         self._stop_event.set()

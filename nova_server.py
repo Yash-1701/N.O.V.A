@@ -183,6 +183,8 @@ class NovaRuntime:
             "wake_enabled": self.wake.wake_enabled,
             "session": self.wake.get_session_state(),
             "language": self.audio.get_language_state(),
+            "speaking": self.audio.is_speaking(),
+            "paused": self.audio.is_paused(),
             "mic_index": self.audio.selected_mic_index,
             "tts_voice": self.audio.voice,
             "weather": self._cached_weather,
@@ -346,8 +348,18 @@ async def api_talk():
 
 @app.post("/api/stop-speaking")
 async def api_stop_speaking():
-    get_runtime().audio.stop_speaking()
+    get_runtime().audio.stop()
     return {"ok": True, "message": "Speech stopped."}
+
+@app.post("/api/pause-speaking")
+async def api_pause_speaking():
+    ok = get_runtime().audio.pause()
+    return {"ok": ok, "paused": get_runtime().audio.is_paused()}
+
+@app.post("/api/resume-speaking")
+async def api_resume_speaking():
+    ok = get_runtime().audio.resume()
+    return {"ok": ok, "paused": get_runtime().audio.is_paused()}
 
 @app.post("/api/wake-mode")
 async def api_wake_mode(req: WakeModeRequest):
