@@ -34,5 +34,6 @@ pywin32>=312
 
 # Existing Optional / Camera / Utility Modules
 opencv-python>=5.0.0
+mss>=10.2.0
 numpy>=2.5.0
 requests>=2.34.2

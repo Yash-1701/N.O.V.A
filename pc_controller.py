@@ -5,8 +5,11 @@ import datetime
 import io
 import os
 import re
+import shutil
+import string
 import subprocess
 import sys
+import time
 import uuid
 import webbrowser
 from contextlib import redirect_stdout
@@ -70,6 +73,90 @@ ALLOWLISTED_APPS: Dict[str, List[str]] = {
     "vs code": ["cmd", "/c", "code"],
     "spotify": ["cmd", "/c", "start", "spotify:"],
 }
+
+APP_ALIASES: Dict[str, Dict[str, Any]] = {
+    "spotify": {"label": "Spotify", "exes": ("spotify.exe", "spotifywebhelper.exe", "spotifylauncher.exe"), "appx": "SpotifyAB\\.SpotifyMusic|Spotify", "win_titles": ("spotify",)},
+    "chrome": {"label": "Google Chrome", "exes": ("chrome.exe",), "appx": "", "win_titles": ("google chrome",)},
+    "google chrome": {"label": "Google Chrome", "exes": ("chrome.exe",), "appx": "", "win_titles": ("google chrome",)},
+    "edge": {"label": "Microsoft Edge", "exes": ("msedge.exe",), "appx": "", "win_titles": ("microsoft edge",)},
+    "microsoft edge": {"label": "Microsoft Edge", "exes": ("msedge.exe",), "appx": "", "win_titles": ("microsoft edge",)},
+    "brave": {"label": "Brave", "exes": ("brave.exe",), "appx": "", "win_titles": ("brave",)},
+    "discord": {"label": "Discord", "exes": ("discord.exe", "update.exe"), "appx": "", "win_titles": ("discord",)},
+    "whatsapp": {"label": "WhatsApp", "exes": ("whatsapp.exe", "whatsappdesktop.exe"), "appx": "WhatsApp", "win_titles": ("whatsapp",)},
+    "vscode": {"label": "VS Code", "exes": ("code.exe",), "appx": "", "win_titles": ("visual studio code",)},
+    "vs code": {"label": "VS Code", "exes": ("code.exe",), "appx": "", "win_titles": ("visual studio code",)},
+    "obs": {"label": "OBS Studio", "exes": ("obs64.exe", "obs32.exe"), "appx": "", "win_titles": ("obs studio",)},
+    "prime video": {"label": "Amazon Prime Video", "exes": ("primevideo.exe", "amazonprimevideo.exe"), "appx": "PrimeVideo|AmazonVideo", "win_titles": ("prime video", "amazon prime")},
+    "amazon prime": {"label": "Amazon Prime Video", "exes": ("primevideo.exe", "amazonprimevideo.exe"), "appx": "PrimeVideo|AmazonVideo", "win_titles": ("prime video", "amazon prime")},
+    "prime": {"label": "Amazon Prime Video", "exes": ("primevideo.exe", "amazonprimevideo.exe"), "appx": "PrimeVideo|AmazonVideo", "win_titles": ("prime video", "amazon prime")},
+    "netflix": {"label": "Netflix", "exes": ("netflix.exe",), "appx": "Netflix", "win_titles": ("netflix",)},
+    "jiocinema": {"label": "JioCinema", "exes": ("jiocinema.exe",), "appx": "JioCinema", "win_titles": ("jiocinema",)},
+    "hotstar": {"label": "JioHotstar", "exes": ("hotstar.exe", "jiohotstar.exe"), "appx": "Hotstar|JioHotstar", "win_titles": ("hotstar", "jiohotstar")},
+    "jiohotstar": {"label": "JioHotstar", "exes": ("hotstar.exe", "jiohotstar.exe"), "appx": "Hotstar|JioHotstar", "win_titles": ("hotstar", "jiohotstar")},
+    "notepad": {"label": "Notepad", "exes": ("notepad.exe",), "appx": "WindowsNotepad", "win_titles": ("notepad",)},
+    "calculator": {"label": "Calculator", "exes": ("calculatorapp.exe", "calc.exe"), "appx": "WindowsCalculator", "win_titles": ("calculator",)},
+    "calc": {"label": "Calculator", "exes": ("calculatorapp.exe", "calc.exe"), "appx": "WindowsCalculator", "win_titles": ("calculator",)},
+    "vlc": {"label": "VLC", "exes": ("vlc.exe",), "appx": "", "win_titles": ("vlc media player",)},
+    "telegram": {"label": "Telegram", "exes": ("telegram.exe",), "appx": "Telegram", "win_titles": ("telegram",)},
+    "slack": {"label": "Slack", "exes": ("slack.exe",), "appx": "Slack", "win_titles": ("slack",)},
+    "steam": {"label": "Steam", "exes": ("steam.exe", "steamwebhelper.exe"), "appx": "", "win_titles": ("steam",)},
+    "paint": {"label": "Paint", "exes": ("mspaint.exe",), "appx": "Paint", "win_titles": ("paint",)},
+    "explorer": {"label": "File Explorer", "exes": (), "appx": "", "win_titles": ("file explorer",)},
+    "terminal": {"label": "Windows Terminal", "exes": ("windowsterminal.exe", "wt.exe"), "appx": "WindowsTerminal", "win_titles": ("terminal",)},
+}
+
+FILE_TYPE_EXTS: Dict[str, Tuple[str, ...]] = {
+    "pdf": (".pdf",),
+    "word": (".docx", ".doc"),
+    "doc": (".doc", ".docx"),
+    "docx": (".docx", ".doc"),
+    "txt": (".txt", ".md", ".log"),
+    "text": (".txt", ".md", ".log"),
+    "excel": (".xlsx", ".xls", ".csv"),
+    "xlsx": (".xlsx", ".xls"),
+    "csv": (".csv",),
+    "ppt": (".pptx", ".ppt"),
+    "pptx": (".pptx", ".ppt"),
+    "python": (".py", ".pyw"),
+    "py": (".py", ".pyw"),
+    "image": (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"),
+    "photo": (".jpg", ".jpeg", ".png", ".webp"),
+    "jpg": (".jpg", ".jpeg"),
+    "png": (".png",),
+    "video": (".mp4", ".mkv", ".avi", ".mov", ".webm"),
+    "mp4": (".mp4",),
+    "audio": (".mp3", ".wav", ".flac", ".m4a"),
+    "mp3": (".mp3",),
+    "zip": (".zip", ".rar", ".7z"),
+}
+
+_SKIP_SEARCH_DIRS = {
+    "windows",
+    "program files",
+    "program files (x86)",
+    "$recycle.bin",
+    "system volume information",
+    ".git",
+    "node_modules",
+    "__pycache__",
+    "perflogs",
+    "recovery",
+    "$winreagent",
+    "programdata",
+}
+
+def _get_local_drives() -> List[Path]:
+    if sys.platform != "win32":
+        return [Path("/")]
+    drives: List[Path] = []
+    bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+    for letter in string.ascii_uppercase:
+        if bitmask & 1:
+            p = Path(f"{letter}:\\")
+            if p.exists():
+                drives.append(p)
+        bitmask >>= 1
+    return drives
 
 MEDIA_KEY_MAP = {
     "play_pause": 0xB3,
@@ -470,10 +557,35 @@ class PCController:
         self._tap_vk(vk)
         return {"ok": True, "message": f"Pressed media key '{k}'."}
 
+    def _resolve_app_meta(self, app_name: str) -> Dict[str, Any]:
+        key = app_name.lower().strip()
+        if key in APP_ALIASES:
+            return APP_ALIASES[key]
+        for k, v in APP_ALIASES.items():
+            if k in key or key in k:
+                return v
+        guess_exe = key if key.endswith(".exe") else f"{key.replace(' ', '')}.exe"
+        return {"label": app_name.strip().title(), "exes": (guess_exe,), "appx": re.escape(key.replace(" ", "")), "win_titles": (key,)}
+
+    def _find_matching_processes(self, meta: Dict[str, Any], raw_key: str) -> List[psutil.Process]:
+        target_exes = {e.lower() for e in meta.get("exes", ())}
+        skip_exes = {"update.exe"} if "discord" in raw_key else set()
+        matches: List[psutil.Process] = []
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                pname = (proc.info.get("name") or "").lower()
+                if not pname or pname in skip_exes:
+                    continue
+                if pname in target_exes or (raw_key and len(raw_key) >= 4 and raw_key in pname):
+                    matches.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return matches
+
     def open_app(self, app_name: str) -> Dict[str, Any]:
         key = app_name.lower().strip()
         if not key:
-            return {"ok": False, "error": "App name cannot be empty."}
+            return {"ok": False, "error": "App name cannot be empty.", "message": "App name cannot be empty."}
 
         if key in ALLOWLISTED_APPS:
             try:
@@ -483,6 +595,88 @@ class PCController:
                 return {"ok": True, "app": key, "method": "allowlist", "message": f"Opened {app_name}."}
             except Exception as exc:
                 event_bus.log("WARNING", "pc_controller", f"Allowlist open failed for '{key}'", exc)
+
+        if sys.platform == "win32":
+            shortcut_roots = [
+                Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+                Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+                Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+            ]
+            for root in shortcut_roots:
+                if not root.exists():
+                    continue
+                try:
+                    for lnk in root.rglob("*.lnk"):
+                        if key in lnk.stem.lower():
+                            os.startfile(str(lnk))
+                            return {"ok": True, "app": key, "method": "shortcut", "path": str(lnk), "message": f"Opened {lnk.stem}."}
+                except Exception:
+                    continue
+
+            try:
+                import winreg
+
+                for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    try:
+                        with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths") as base_k:
+                            idx = 0
+                            while True:
+                                try:
+                                    sub_name = winreg.EnumKey(base_k, idx)
+                                    idx += 1
+                                except OSError:
+                                    break
+                                if key.replace(" ", "") in sub_name.lower():
+                                    with winreg.OpenKey(base_k, sub_name) as app_k:
+                                        exe_path, _ = winreg.QueryValueEx(app_k, "")
+                                        if exe_path and Path(exe_path).exists():
+                                            os.startfile(str(exe_path))
+                                            return {"ok": True, "app": key, "method": "registry_app_path", "path": str(exe_path), "message": f"Opened {app_name}."}
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+
+            meta = self._resolve_app_meta(app_name)
+            appx_pat = meta.get("appx") or re.escape(key.replace(" ", ""))
+            if appx_pat:
+                try:
+                    ps_cmd = (
+                        f"Get-AppxPackage | Where-Object {{ $_.Name -match '{appx_pat}' }} "
+                        "| Select-Object -First 1 -ExpandProperty PackageFamilyName"
+                    )
+                    proc = subprocess.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    pfn = (proc.stdout or "").strip()
+                    if pfn:
+                        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{pfn}!App"])
+                        return {"ok": True, "app": key, "method": "appx", "package": pfn, "message": f"Opened {meta['label']}."}
+                except Exception as exc:
+                    event_bus.log("WARNING", "pc_controller", f"Appx launch check failed for '{key}'", exc)
+
+            folder_roots = [
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
+                Path(os.environ.get("PROGRAMFILES", "")),
+                Path(os.environ.get("PROGRAMFILES(X86)", "")),
+            ]
+            exe_targets = {e.lower() for e in meta.get("exes", ())}
+            for root in folder_roots:
+                if not root.exists():
+                    continue
+                try:
+                    for child in root.iterdir():
+                        if key.replace(" ", "") in child.name.lower().replace(" ", "") and child.is_dir():
+                            for exe in child.rglob("*.exe"):
+                                if exe.name.lower() in exe_targets or key.replace(" ", "") in exe.stem.lower():
+                                    os.startfile(str(exe))
+                                    return {"ok": True, "app": key, "method": "install_folder", "path": str(exe), "message": f"Opened {app_name}."}
+                except Exception:
+                    continue
 
         if app_open is not None:
             buf = io.StringIO()
@@ -495,32 +689,261 @@ class PCController:
             except Exception as exc:
                 event_bus.log("WARNING", "pc_controller", f"AppOpener failed for '{key}'", exc)
 
-        return {"ok": False, "error": f"Could not find allowlisted or installed app '{app_name}'."}
+        return {"ok": False, "error": f"Could not find installed app '{app_name}'.", "message": f"I couldn't find '{app_name}' installed on your laptop, Boss."}
 
     def close_app(self, app_name: str) -> Dict[str, Any]:
         key = app_name.lower().strip()
         if not key:
-            return {"ok": False, "error": "App name cannot be empty."}
-        if app_close is not None:
-            buf = io.StringIO()
-            try:
-                with redirect_stdout(buf):
-                    app_close(key, match_closest=True)
-                out = buf.getvalue()
-                if "NOT FOUND" not in out.upper():
-                    return {"ok": True, "message": f"Requested closing {app_name}."}
-            except Exception as exc:
-                event_bus.log("WARNING", "pc_controller", f"AppOpener close failed for '{key}'", exc)
+            return {"ok": False, "error": "App name cannot be empty.", "message": "App name cannot be empty."}
 
-        if gw is not None:
-            matches = [w for w in gw.getAllWindows() if key in (w.title or "").lower()]
-            if matches:
+        meta = self._resolve_app_meta(app_name)
+        label = meta["label"]
+        running = self._find_matching_processes(meta, key)
+
+        uwp_windows = []
+        if gw is not None and meta.get("win_titles"):
+            try:
+                for w in gw.getAllWindows():
+                    wt = (w.title or "").lower()
+                    if any(t in wt for t in meta["win_titles"]):
+                        uwp_windows.append(w)
+            except Exception:
+                pass
+
+        if not running and not uwp_windows:
+            return {"ok": False, "not_running": True, "app": label, "message": f"{label} is not running, Boss."}
+
+        errors: List[str] = []
+        killed_exes: List[str] = []
+
+        for exe in meta.get("exes", ()):
+            if sys.platform == "win32":
                 try:
-                    matches[0].close()
-                    return {"ok": True, "message": f"Closed window '{matches[0].title}'."}
+                    tk = subprocess.run(
+                        ["taskkill", "/F", "/IM", exe, "/T"],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    if tk.returncode == 0:
+                        killed_exes.append(exe)
+                    elif "not found" not in (tk.stderr or tk.stdout or "").lower():
+                        err_clean = (tk.stderr or tk.stdout or "").strip()
+                        if err_clean:
+                            errors.append(err_clean)
                 except Exception as exc:
-                    return {"ok": False, "error": str(exc)}
-        return {"ok": False, "error": f"No active window found matching '{app_name}'."}
+                    errors.append(str(exc))
+
+        for proc in running:
+            try:
+                if proc.is_running():
+                    proc.kill()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                errors.append(f"Access denied terminating {proc.info.get('name')} (PID {proc.pid}).")
+            except Exception as exc:
+                errors.append(str(exc))
+
+        for w in uwp_windows:
+            try:
+                w.close()
+            except Exception:
+                pass
+
+        time.sleep(0.55)
+        remaining = self._find_matching_processes(meta, key)
+        if not remaining:
+            return {"ok": True, "app": label, "verified_closed": True, "killed_exes": killed_exes, "message": f"Boss, {label} is closed."}
+
+        rem_names = sorted({f"{p.info.get('name')}(PID {p.pid})" for p in remaining})
+        err_detail = "; ".join(errors[:2]) if errors else "process is still running"
+        return {
+            "ok": False,
+            "app": label,
+            "verified_closed": False,
+            "remaining": rem_names,
+            "error": err_detail,
+            "message": f"Could not fully close {label} ({', '.join(rem_names)} still running: {err_detail}).",
+        }
+
+    def _score_match(self, query_lower: str, name_stem: str) -> int:
+        stem = name_stem.lower()
+        if stem == query_lower:
+            return 100
+        if stem.startswith(query_lower):
+            return 85
+        if query_lower in stem:
+            return 70
+        q_tokens = [t for t in re.split(r"[\s_\-.]+", query_lower) if t]
+        if q_tokens and all(t in stem for t in q_tokens):
+            return 60
+        overlap = sum(1 for t in q_tokens if t in stem)
+        if q_tokens and overlap > 0:
+            return int(40 * (overlap / len(q_tokens)))
+        return 0
+
+    def _search_roots(self) -> List[Path]:
+        user_prof = Path(os.environ.get("USERPROFILE", ""))
+        priority = [
+            user_prof / "Desktop",
+            user_prof / "Documents",
+            user_prof / "Downloads",
+            user_prof / "Pictures",
+            user_prof / "Videos",
+            user_prof / "Music",
+            user_prof / "OneDrive",
+        ]
+        roots = [p for p in priority if p.exists()]
+        for drv in _get_local_drives():
+            if drv not in roots:
+                roots.append(drv)
+        return roots
+
+    def find_and_open_file(
+        self,
+        query: str,
+        file_type: Optional[str] = None,
+        *,
+        open_result: bool = True,
+        max_seconds: float = 8.0,
+    ) -> Dict[str, Any]:
+        q = query.strip().strip('"').strip("'")
+        if not q:
+            return {"ok": False, "message": "File search query cannot be empty."}
+        q_low = q.lower()
+        allowed_exts: Optional[Tuple[str, ...]] = None
+        if file_type:
+            ft = file_type.lower().strip().lstrip(".")
+            allowed_exts = FILE_TYPE_EXTS.get(ft, (f".{ft}",))
+        else:
+            ext_in_q = Path(q_low).suffix
+            if ext_in_q:
+                allowed_exts = (ext_in_q,)
+                q_low = Path(q_low).stem
+
+        deadline = time.monotonic() + max_seconds
+        seen: set = set()
+        hits: List[Tuple[int, str]] = []
+
+        for root in self._search_roots():
+            if time.monotonic() > deadline:
+                break
+            is_drive_root = root.parent == root
+            for cur_root, dirs, files in os.walk(str(root), topdown=True):
+                if time.monotonic() > deadline:
+                    break
+                cur_low = cur_root.lower()
+                if "appdata\\local\\temp" in cur_low or "appdata\\local\\packages" in cur_low:
+                    dirs[:] = []
+                    continue
+                dirs[:] = [
+                    d for d in dirs
+                    if d.lower() not in _SKIP_SEARCH_DIRS and not d.startswith(".")
+                ]
+                if is_drive_root and cur_root.count(os.sep) > 5:
+                    dirs[:] = []
+                for fname in files:
+                    fp = Path(cur_root) / fname
+                    fp_str = str(fp)
+                    if fp_str in seen:
+                        continue
+                    seen.add(fp_str)
+                    if allowed_exts and fp.suffix.lower() not in allowed_exts:
+                        continue
+                    score = self._score_match(q_low, fp.stem)
+                    if score < 40 and q_low in fname.lower():
+                        score = 65
+                    if score >= 40:
+                        hits.append((score, fp_str))
+                        if score == 100:
+                            break
+                if any(s == 100 for s, _ in hits):
+                    break
+            if any(s == 100 for s, _ in hits):
+                break
+
+        if not hits:
+            return {"ok": False, "matches": [], "message": f"I couldn't find a file matching '{query}', Boss."}
+
+        hits.sort(key=lambda x: (-x[0], len(x[1])))
+        top_path = hits[0][1]
+        others = [p for _, p in hits[1:6]]
+        if open_result and sys.platform == "win32":
+            try:
+                os.startfile(top_path)
+            except Exception as exc:
+                return {"ok": False, "path": top_path, "error": str(exc), "message": f"Found '{top_path}' but failed to open it: {exc}"}
+
+        msg = f"Opened file '{Path(top_path).name}' ({top_path})."
+        if others:
+            msg += f" Found {len(others)} other close match(es)."
+        return {"ok": True, "path": top_path, "matches": [top_path, *others], "others": others, "message": msg}
+
+    def find_and_open_folder(
+        self,
+        query: str,
+        *,
+        open_result: bool = True,
+        max_seconds: float = 8.0,
+    ) -> Dict[str, Any]:
+        q = query.strip().strip('"').strip("'")
+        if not q:
+            return {"ok": False, "message": "Folder search query cannot be empty."}
+        q_low = q.lower()
+        deadline = time.monotonic() + max_seconds
+        seen: set = set()
+        hits: List[Tuple[int, str]] = []
+
+        for root in self._search_roots():
+            if time.monotonic() > deadline:
+                break
+            is_drive_root = root.parent == root
+            for cur_root, dirs, _ in os.walk(str(root), topdown=True):
+                if time.monotonic() > deadline:
+                    break
+                cur_low = cur_root.lower()
+                if "appdata\\local\\temp" in cur_low or "appdata\\local\\packages" in cur_low:
+                    dirs[:] = []
+                    continue
+                dirs[:] = [
+                    d for d in dirs
+                    if d.lower() not in _SKIP_SEARCH_DIRS and not d.startswith(".")
+                ]
+                if is_drive_root and cur_root.count(os.sep) > 4:
+                    dirs[:] = []
+                for dname in dirs:
+                    dp = str(Path(cur_root) / dname)
+                    if dp in seen:
+                        continue
+                    seen.add(dp)
+                    score = self._score_match(q_low, dname)
+                    if score >= 50:
+                        hits.append((score, dp))
+                        if score == 100:
+                            break
+                if any(s == 100 for s, _ in hits):
+                    break
+            if any(s == 100 for s, _ in hits):
+                break
+
+        if not hits:
+            return {"ok": False, "matches": [], "message": f"I couldn't find a folder matching '{query}', Boss."}
+
+        hits.sort(key=lambda x: (-x[0], len(x[1])))
+        top_path = hits[0][1]
+        others = [p for _, p in hits[1:6]]
+        if open_result and sys.platform == "win32":
+            try:
+                os.startfile(top_path)
+            except Exception as exc:
+                return {"ok": False, "path": top_path, "error": str(exc), "message": f"Found '{top_path}' but failed to open it: {exc}"}
+
+        msg = f"Opened folder '{Path(top_path).name}' ({top_path})."
+        if others:
+            msg += f" Found {len(others)} other close match(es)."
+        return {"ok": True, "path": top_path, "matches": [top_path, *others], "others": others, "message": msg}
 
     def focus_window(self, title_query: str) -> Dict[str, Any]:
         if gw is None:

@@ -71,6 +71,13 @@ _APP_SIGNATURES: Dict[str, Dict[str, Any]] = {
         "app_path_keys": ("hotstar", "jiohotstar"),
         "folder_keywords": ("hotstar", "jiohotstar"),
     },
+    "jiocinema": {
+        "display_name": "JioCinema",
+        "appx_pattern": "JioCinema",
+        "shortcut_keywords": ("jiocinema",),
+        "app_path_keys": ("jiocinema",),
+        "folder_keywords": ("jiocinema",),
+    },
     "spotify": {
         "display_name": "Spotify",
         "appx_pattern": "SpotifyAB\\.SpotifyMusic|Spotify",
@@ -196,19 +203,31 @@ class MediaController:
         self._app_cache[key] = (now, dict(res))
         return res
 
-    def launch_installed_app(self, platform: str) -> Dict[str, Any]:
+    def launch_installed_app(self, platform: str, title: str = "") -> Dict[str, Any]:
         info = self.check_platform_installed(platform)
         if not info.get("installed"):
             return {"ok": False, "installed": False, "display_name": info.get("display_name", platform)}
         method = info.get("method")
         target = info.get("target", "")
+        display_name = info.get("display_name", platform)
         try:
+            launched = False
             if method == "appx" and target:
                 subprocess.Popen(["explorer.exe", target])
-                return {"ok": True, "installed": True, "method": "appx", "target": target}
-            if method in ("shortcut_or_pwa", "registry_app_path") and target:
+                launched = True
+            elif method in ("shortcut_or_pwa", "registry_app_path") and target:
                 os.startfile(target)
-                return {"ok": True, "installed": True, "method": method, "target": target}
+                launched = True
+            if launched:
+                if title.strip():
+                    return {
+                        "ok": True,
+                        "installed": True,
+                        "method": method,
+                        "target": target,
+                        "message": f"Launched installed {display_name} app on your laptop for '{title.strip()}'.",
+                    }
+                return {"ok": True, "installed": True, "method": method, "target": target, "message": f"Launched installed {display_name} app."}
         except Exception as exc:
             event_bus.log("WARNING", "media_controller", f"Launching local app for {platform} failed", exc)
             return {"ok": False, "installed": True, "error": str(exc)}

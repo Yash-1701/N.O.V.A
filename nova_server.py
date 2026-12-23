@@ -53,6 +53,7 @@ load_dotenv(BASE_DIR / ".env")
 
 from agent_router import AgentRouter, save_code_to_workspace, search_memories_db
 from audio_engine import AudioEngine
+from capture_controller import capture_controller
 from flash_briefing import get_live_weather, load_schedule
 from media_controller import media_controller
 from nova_events import event_bus
@@ -94,6 +95,7 @@ class NovaRuntime:
             on_command=self._on_voice_command,
             on_shutdown=self.request_shutdown,
         )
+        capture_controller.bind_audio_context(self.audio, self.wake)
         self._ws_clients: Set[WebSocket] = set()
         self._ws_lock = threading.Lock()
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -312,6 +314,11 @@ class NovaRuntime:
                 fut.result(timeout=1.5)
             except Exception:
                 pass
+
+        try:
+            capture_controller.shutdown()
+        except Exception as exc:
+            print(f"[SHUTDOWN] capture stop error: {exc}")
 
         try:
             self.wake.stop()

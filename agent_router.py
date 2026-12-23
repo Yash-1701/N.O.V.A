@@ -21,6 +21,7 @@ from google.genai import types
 
 from audio_engine import LANGUAGE_PROFILES, detect_language_switch, transliterate_devanagari_to_roman
 from broadcast_intercom import execute_broadcast
+from capture_controller import capture_controller
 from flash_briefing import (
     add_schedule_event,
     compile_flash_briefing,
@@ -463,6 +464,44 @@ class AgentRouter:
             router._record_tool("pc_close_app", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
+        def pc_find_and_open_file(query: str, file_type: str = "") -> str:
+            res = pc_controller.find_and_open_file(query=query, file_type=file_type.strip() or None)
+            router._record_tool("pc_find_and_open_file", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def pc_find_and_open_folder(query: str) -> str:
+            res = pc_controller.find_and_open_folder(query=query)
+            router._record_tool("pc_find_and_open_folder", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def capture_photo() -> str:
+            res = capture_controller.capture_photo(open_preview=True)
+            router._record_tool("capture_photo", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def record_webcam_video(duration_seconds: int = 0) -> str:
+            dur = float(duration_seconds) if duration_seconds > 0 else None
+            res = capture_controller.start_video_recording(duration_s=dur)
+            router._record_tool("record_webcam_video", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def record_screen(duration_seconds: int = 0) -> str:
+            dur = float(duration_seconds) if duration_seconds > 0 else None
+            res = capture_controller.start_screen_recording(duration_s=dur)
+            router._record_tool("record_screen", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def record_voice(duration_seconds: int = 0) -> str:
+            dur = float(duration_seconds) if duration_seconds > 0 else None
+            res = capture_controller.start_voice_recording(duration_s=dur)
+            router._record_tool("record_voice", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def stop_recording(kind: str = "all") -> str:
+            res = capture_controller.stop_recording(kind=kind or "all")
+            router._record_tool("stop_recording", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
         def pc_focus_window(window_title: str) -> str:
             res = pc_controller.focus_window(window_title)
             router._record_tool("pc_focus_window", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
@@ -644,6 +683,13 @@ class AgentRouter:
             youtube_play_search,
             pc_open_app,
             pc_close_app,
+            pc_find_and_open_file,
+            pc_find_and_open_folder,
+            capture_photo,
+            record_webcam_video,
+            record_screen,
+            record_voice,
+            stop_recording,
             pc_focus_window,
             pc_volume,
             pc_app_volume,
@@ -802,13 +848,42 @@ class AgentRouter:
         tool_name = ""
         res: Optional[Dict[str, Any]] = None
 
-        m_wifi = re.match(r"^(?:please\s+)?(?P<act>toggle|turn\s+on|turn\s+off|enable|disable|check)\s+wi-?fi$", low)
-        if m_wifi or low in ("wifi on", "wifi off", "wifi status", "toggle wifi"):
-            raw_act = (m_wifi.group("act") if m_wifi else low.replace("wifi", "")).strip()
-            act_map = {"turn on": "on", "enable": "on", "on": "on", "turn off": "off", "disable": "off", "off": "off", "check": "status", "status": "status", "toggle": "toggle"}
-            act = act_map.get(raw_act, "toggle")
-            tool_name = "pc_wifi"
-            res = {"ok": True, "message": f"[dry_run] Wi-Fi -> {act}", "action": act} if dry_run else pc_controller.set_wifi(act)
+        m_dur = re.search(r"\bfor\s+(\d+)\s*(?:s|sec|secs|second|seconds)\b", low)
+        dur_val = float(m_dur.group(1)) if m_dur else None
+
+        if any(p in low for p in ("stop screen recording", "stop screen record")):
+            tool_name = "stop_recording"
+            res = {"ok": True, "message": "[dry_run] stop screen recording"} if dry_run else capture_controller.stop_recording("screen")
+        elif any(p in low for p in ("stop video recording", "stop video record", "stop webcam recording")) or low == "stop video":
+            tool_name = "stop_recording"
+            res = {"ok": True, "message": "[dry_run] stop video recording"} if dry_run else capture_controller.stop_recording("video")
+        elif any(p in low for p in ("stop voice recording", "stop audio recording", "stop voice record")):
+            tool_name = "stop_recording"
+            res = {"ok": True, "message": "[dry_run] stop voice recording"} if dry_run else capture_controller.stop_recording("voice")
+        elif low in ("stop recording", "stop record", "recording band karo", "recording roko"):
+            tool_name = "stop_recording"
+            res = {"ok": True, "message": "[dry_run] stop all recordings"} if dry_run else capture_controller.stop_recording("all")
+        elif any(p in low for p in ("meri photo kheecho", "photo kheecho", "take my photo", "take a photo", "click a picture", "click my photo", "capture photo", "photo lo", "photo click karo")):
+            tool_name = "capture_photo"
+            res = {"ok": True, "message": "[dry_run] capture photo"} if dry_run else capture_controller.capture_photo(open_preview=True)
+        elif any(p in low for p in ("screen recording karo", "record my screen", "start screen recording", "screen record karo", "record screen")):
+            tool_name = "record_screen"
+            res = {"ok": True, "message": f"[dry_run] start screen recording ({dur_val or 'manual'}s)"} if dry_run else capture_controller.start_screen_recording(duration_s=dur_val)
+        elif any(p in low for p in ("voice record karo", "record my voice", "start voice recording", "audio record karo", "record voice", "voice recording karo")):
+            tool_name = "record_voice"
+            res = {"ok": True, "message": f"[dry_run] start voice recording ({dur_val or 'manual'}s)"} if dry_run else capture_controller.start_voice_recording(duration_s=dur_val)
+        elif any(p in low for p in ("meri video recording karo", "video recording karo", "record video", "start video recording", "record my video", "webcam recording karo")):
+            tool_name = "record_webcam_video"
+            res = {"ok": True, "message": f"[dry_run] start webcam video recording ({dur_val or 'manual'}s)"} if dry_run else capture_controller.start_video_recording(duration_s=dur_val)
+
+        if res is None:
+            m_wifi = re.match(r"^(?:please\s+)?(?P<act>toggle|turn\s+on|turn\s+off|enable|disable|check)\s+wi-?fi$", low)
+            if m_wifi or low in ("wifi on", "wifi off", "wifi status", "toggle wifi"):
+                raw_act = (m_wifi.group("act") if m_wifi else low.replace("wifi", "")).strip()
+                act_map = {"turn on": "on", "enable": "on", "on": "on", "turn off": "off", "disable": "off", "off": "off", "check": "status", "status": "status", "toggle": "toggle"}
+                act = act_map.get(raw_act, "toggle")
+                tool_name = "pc_wifi"
+                res = {"ok": True, "message": f"[dry_run] Wi-Fi -> {act}", "action": act} if dry_run else pc_controller.set_wifi(act)
 
         if res is None:
             m_fm = re.match(r"^(?:please\s+)?(?P<act>toggle|turn\s+on|turn\s+off|enable|disable)\s+(?:flight|airplane)\s+mode$", low)
@@ -853,16 +928,59 @@ class AgentRouter:
                     res = {"ok": True, "message": f"[dry_run] master volume -> {lvl}%", "level": lvl} if dry_run else pc_controller.set_volume(level=lvl, action="set")
 
         if res is None:
+            m_close = (
+                re.match(r"^(?:please\s+)?(?:close|kill|quit|exit|band\s+karo|band\s+kar)\s+(?:the\s+)?(?P<app>.+?)(?:\s+app)?$", low)
+                or re.match(r"^(?P<app>.+?)\s+(?:band\s+karo|band\s+kar|close\s+karo|close\s+kar)$", low)
+            )
+            if m_close:
+                app_target = m_close.group("app").strip()
+                if app_target and app_target not in ("nova", "yourself", "this", "window", "tab"):
+                    tool_name = "pc_close_app"
+                    res = {"ok": True, "message": f"[dry_run] close {app_target}", "app": app_target} if dry_run else pc_controller.close_app(app_target)
+
+        if res is None:
+            m_folder = re.match(r"^(?:please\s+)?(?:open|find\s+and\s+open|find)\s+(?:the\s+)?(?P<q>.+?)\s+(?:folder|directory)$", low) or re.match(r"^(?:please\s+)?(?:open|find)\s+(?:the\s+)?(?:folder|directory)\s+(?:named\s+|called\s+)?(?P<q>.+)$", low)
+            if m_folder:
+                fq = m_folder.group("q").strip()
+                tool_name = "pc_find_and_open_folder"
+                res = {"ok": True, "message": f"[dry_run] find_and_open_folder {fq}", "query": fq} if dry_run else pc_controller.find_and_open_folder(fq)
+
+        if res is None:
+            m_file = (
+                re.match(r"^(?:please\s+)?(?:open|find\s+and\s+open|find)\s+(?:the\s+|my\s+)?(?P<q>.+?)\s+(?P<ft>pdf|docx|doc|txt|text|xlsx|csv|pptx|ppt|file|document|spreadsheet|presentation|python|py|jpg|png|mp4|mp3|zip)$", low)
+                or re.match(r"^(?:please\s+)?(?:open|find\s+and\s+open|find)\s+(?:the\s+|my\s+)?(?P<q>[^\s]+\.(?:pdf|docx|doc|txt|xlsx|csv|pptx|ppt|py|jpg|jpeg|png|mp4|mp3|zip))$", low)
+            )
+            if m_file:
+                fq = m_file.group("q").strip()
+                ft = (m_file.groupdict().get("ft") or "").strip()
+                if ft in ("file", "document", "spreadsheet", "presentation"):
+                    ft = ""
+                tool_name = "pc_find_and_open_file"
+                res = {"ok": True, "message": f"[dry_run] find_and_open_file {fq} ({ft or 'any'})", "query": fq, "file_type": ft} if dry_run else pc_controller.find_and_open_file(fq, file_type=ft or None)
+
+        if res is None:
+            m_open_app = re.match(r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?P<app>spotify|chrome|google\s+chrome|edge|microsoft\s+edge|brave|discord|whatsapp|vscode|vs\s+code|obs|notepad|calculator|calc|vlc|telegram|slack|steam|paint|explorer|terminal|task\s+manager|settings)(?:\s+app)?$", low)
+            if m_open_app:
+                app_target = m_open_app.group("app").strip()
+                tool_name = "pc_open_app"
+                res = {"ok": True, "message": f"[dry_run] open {app_target}", "app": app_target} if dry_run else pc_controller.open_app(app_target)
+
+        if res is None:
             return None
 
         reply = res.get("message") or res.get("error") or "Done, Boss."
+        if res.get("others"):
+            other_lines = "\n".join(f"- `{p}`" for p in res["others"])
+            reply_full = f"{reply}\n\nOther close matches:\n{other_lines}"
+        else:
+            reply_full = reply
         status = "ok" if res.get("ok") else "warn"
         action_entry = {"name": tool_name, "status": status, "summary": reply[:160]}
         event_bus.emit_tool(tool_name, status, reply[:160])
         self._history_turns.append((text, reply))
         msg = event_bus.emit_message(
             "assistant",
-            reply,
+            reply_full,
             spoken_text=reply,
             tools=[action_entry],
             suggestions=["Check system stats", "Set volume to 50"],
@@ -878,8 +996,8 @@ class AgentRouter:
             "ok": bool(res.get("ok")),
             "exit": False,
             "spoken_summary": reply,
-            "full_markdown": reply,
-            "reply": reply,
+            "full_markdown": reply_full,
+            "reply": reply_full,
             "model": "pc_controller",
             "tools": [action_entry],
             "actions": [action_entry],

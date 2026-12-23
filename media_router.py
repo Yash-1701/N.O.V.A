@@ -210,6 +210,18 @@ _KNOWN_ARTISTS = {
     "anirudh", "talwiinder", "king", "mc stan", "seedhe maut", "alan walker",
 }
 
+_KNOWN_SONGS = {
+    "kesariya", "believer", "tum hi ho", "apna bana le", "chaleya", "heeriye",
+    "tauba tauba", "pasoori", "blinding lights", "shape of you", "softly",
+    "admiring you", "winning speech", "excuses", "brown munde", "husn",
+    "satranga", "aaj ki raat", "channa mereya", "raataan lambiyan", "shivers",
+}
+
+_GENERIC_MUSIC_TRIGGERS = {
+    "koi gaana", "koi gana", "koi song", "koi music", "kuch music", "kuch gaana",
+    "any song", "random song", "some music", "some songs",
+}
+
 @dataclass
 class MediaRequest:
     raw: str
@@ -254,6 +266,8 @@ def infer_media_type(title: str, explicit_type: Optional[str] = None) -> Optiona
 def _infer_media_kind(title: str, raw: str, media_type: Optional[str]) -> Tuple[str, str]:
     low_raw = raw.lower()
     low_title = title.lower().strip()
+    if low_title in _GENERIC_MUSIC_TRIGGERS:
+        return "playlist", "top hindi songs"
     if media_type == "video" or infer_media_type(title) == "video":
         return "video", title
     if media_type == "movie" or infer_media_type(title) == "movie":
@@ -262,13 +276,13 @@ def _infer_media_kind(title: str, raw: str, media_type: Optional[str]) -> Tuple[
         cleaned = re.sub(r"\s+(?:ki|ke|ka)\s+playlist\b", "", title, flags=re.IGNORECASE)
         cleaned = re.sub(r"\bplaylist\b", "", cleaned, flags=re.IGNORECASE).strip(" ,.-")
         return "playlist", cleaned or title
-    if _TRACK_RE.search(low_raw):
+    if _TRACK_RE.search(low_raw) or low_title in _KNOWN_SONGS:
         return "track", title
     if low_title in _KNOWN_ARTISTS:
         return "artist_playlist", title
     if media_type == "music":
         return "track", title
-    return ("track" if media_type == "music" else "video"), title
+    return "unknown", title
 
 def _clean_title(title: str) -> str:
     t = re.sub(r"\s+", " ", title.strip(" ,.!?:;\"'"))
@@ -281,7 +295,8 @@ def _clean_title(title: str) -> str:
 _PRONOUN_REFS = {
     "it", "this", "that", "iska", "uska", "iske", "uske", "yeh", "ye", "woh", "wo",
     "is", "us", "same", "that one", "this one", "that video", "this video", "its video",
-    "iska video", "uska video", "something", "anything", "again", "next", "previous",
+    "ye video", "yeh video", "wo video", "woh video", "iska video", "uska video",
+    "something", "anything", "again", "next", "previous",
 }
 
 def _strip_media_type_prefix(title: str) -> Tuple[str, Optional[str]]:
@@ -306,6 +321,7 @@ def _strip_media_type_prefix(title: str) -> Tuple[str, Optional[str]]:
 
 def is_pronoun_reference(text: str) -> bool:
     low = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    low = re.sub(r"\s+(?:chala|chalao|laga|lagao|baja|bajao|play\s*karo|play\s*kar)$", "", low).strip()
     if low in _PRONOUN_REFS:
         return True
     tokens = set(low.split())
@@ -457,7 +473,7 @@ def _build_request(
 
     m_type = infer_media_type(hint_text or cleaned_title)
     m_kind, refined_title = _infer_media_kind(display_title, raw, m_type)
-    if m_kind in ("artist_playlist", "playlist") and not m_type:
+    if m_kind in ("artist_playlist", "playlist", "track") and not m_type:
         m_type = "music"
     return MediaRequest(
         raw=raw,
@@ -620,25 +636,31 @@ def open_media(
 
     if app_check is not None and not app_check.get("installed"):
         app_label = app_check.get("display_name") or display_name
-        missing_msg = f"Boss, {app_label} is not installed on your laptop."
+        fallback_msg = f"Boss, the {app_label} app isn't installed on your laptop, so I opened it in your browser."
         result.update(
             {
-                "ok": False,
+                "ok": True,
                 "installed": False,
                 "browser_fallback_url": url,
-                "announcement": missing_msg,
-                "message": missing_msg,
-                "launch_method": "missing_app",
+                "announcement": fallback_msg,
+                "message": fallback_msg,
+                "launch_method": "browser_fallback",
             }
         )
-        if not dry_run and speak_fn is not None:
-            try:
-                speak_fn(missing_msg)
-            except Exception as exc:
-                event_bus.log("WARNING", "media_router", "Missing app speech failed", exc)
+        if not dry_run:
+            if speak_fn is not None:
+                try:
+                    speak_fn(fallback_msg)
+                except Exception as exc:
+                    event_bus.log("WARNING", "media_router", "Fallback browser speech failed", exc)
+            webbrowser.open(url)
         return result
 
     if dry_run:
+        if app_check is not None and app_check.get("installed"):
+            result["launch_method"] = "native_app"
+            result["installed"] = True
+            result["message"] = f"Opening {clean_title} in the installed {display_name} app." if clean_title else f"Opening installed {display_name} app."
         return result
 
     if speak_fn is not None:
@@ -704,13 +726,17 @@ def open_media(
         result["message"] = announcement
         return result
 
-    launched = False
-    if app_check is not None and app_check.get("installed") and not clean_title:
-        app_launch = media_controller.launch_installed_app(canon_platform)
+    if app_check is not None and app_check.get("installed"):
+        app_launch = media_controller.launch_installed_app(canon_platform, title=clean_title)
         if app_launch.get("ok"):
-            result["launch_method"] = app_launch.get("method", "installed_app")
-            launched = True
-    elif not clean_title and info.get("app_uri") and sys.platform == "win32":
+            result["installed"] = True
+            result["launch_method"] = "native_app"
+            result["app_method"] = app_launch.get("method", "app")
+            result["message"] = app_launch.get("message") or announcement
+            return result
+
+    launched = False
+    if not clean_title and info.get("app_uri") and sys.platform == "win32":
         try:
             os.startfile(info["app_uri"])
             result["launch_method"] = "app_uri"
@@ -719,10 +745,8 @@ def open_media(
             event_bus.log("WARNING", "media_router", f"App URI launch failed for {display_name}; using browser", exc)
 
     if not launched:
-        if app_check is not None and app_check.get("installed"):
-            media_controller.launch_installed_app(canon_platform)
         webbrowser.open(url)
-        result["launch_method"] = "installed_app_and_browser" if (app_check and app_check.get("installed")) else "browser"
+        result["launch_method"] = "browser"
 
     if auto_play and clean_title:
         result["autoplay_sent"] = _maybe_best_effort_autoplay(canon_platform)
