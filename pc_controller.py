@@ -3,12 +3,14 @@ from __future__ import annotations
 import ctypes
 import datetime
 import io
+import json
 import os
 import re
 import shutil
 import string
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import webbrowser
@@ -168,6 +170,107 @@ MEDIA_KEY_MAP = {
     "vol_down": 0xAE,
     "vol_up": 0xAF,
 }
+
+START_APP_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "prime video": ("prime video", "amazonvideo", "primevideo", "amazon prime"),
+    "prime_video": ("prime video", "amazonvideo", "primevideo", "amazon prime"),
+    "amazon prime": ("prime video", "amazonvideo", "primevideo", "amazon prime"),
+    "prime": ("prime video", "amazonvideo", "primevideo", "amazon prime"),
+    "pv": ("prime video", "amazonvideo", "primevideo"),
+    "netflix": ("netflix",),
+    "nf": ("netflix",),
+    "spotify": ("spotify",),
+    "sp": ("spotify",),
+    "jiohotstar": ("jiohotstar", "hotstar"),
+    "hotstar": ("jiohotstar", "hotstar"),
+    "jiocinema": ("jiocinema", "jio cinema"),
+    "jio cinema": ("jiocinema", "jio cinema"),
+    "zee5": ("zee5",),
+    "sonyliv": ("sonyliv", "sony liv"),
+    "whatsapp": ("whatsapp",),
+    "telegram": ("telegram",),
+    "discord": ("discord",),
+    "vscode": ("visual studio code", "vscode"),
+    "vs code": ("visual studio code", "vscode"),
+    "calculator": ("calculator",),
+    "notepad": ("notepad",),
+    "terminal": ("terminal",),
+    "chrome": ("google chrome", "chrome"),
+    "edge": ("microsoft edge", "msedge"),
+    "brave": ("brave",),
+    "obs": ("obs studio",),
+    "vlc": ("vlc media player", "vlc"),
+}
+
+_START_APPS_LOCK = threading.Lock()
+_START_APPS_CACHE: Optional[List[Dict[str, str]]] = None
+
+def get_start_apps(refresh: bool = False) -> List[Dict[str, str]]:
+    global _START_APPS_CACHE
+    with _START_APPS_LOCK:
+        if not refresh and _START_APPS_CACHE is not None:
+            return list(_START_APPS_CACHE)
+    if sys.platform != "win32":
+        return []
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-StartApps | ConvertTo-Json -Depth 2"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            err = (proc.stderr or "").strip()
+            if err:
+                event_bus.log("WARNING", "pc_controller", f"Get-StartApps stderr: {err[:200]}")
+            return []
+        data = json.loads(raw)
+        items = data if isinstance(data, list) else [data]
+        parsed: List[Dict[str, str]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            nm = str(it.get("Name") or "").strip()
+            aid = str(it.get("AppID") or "").strip()
+            if nm and aid:
+                parsed.append({"Name": nm, "AppID": aid})
+        with _START_APPS_LOCK:
+            _START_APPS_CACHE = parsed
+        return list(parsed)
+    except Exception as exc:
+        event_bus.log("ERROR", "pc_controller", "Get-StartApps lookup failed", exc)
+        return []
+
+def find_start_app_id(name: str, refresh: bool = False) -> Optional[Dict[str, str]]:
+    raw = (name or "").strip().lower()
+    if not raw:
+        return None
+    terms: List[str] = list(START_APP_ALIASES.get(raw, (raw,)))
+    if raw not in terms:
+        terms.insert(0, raw)
+    apps = get_start_apps(refresh=refresh)
+    for term in terms:
+        for app in apps:
+            if app["Name"].lower() == term:
+                return {"name": app["Name"], "app_id": app["AppID"]}
+    for term in terms:
+        for app in apps:
+            if term in app["Name"].lower() or term in app["AppID"].lower():
+                return {"name": app["Name"], "app_id": app["AppID"]}
+    return None
+
+def launch_start_app(app_id: str) -> Dict[str, Any]:
+    if not app_id or sys.platform != "win32":
+        return {"ok": False, "error": "Missing AppID or unsupported OS."}
+    target = f"shell:AppsFolder\\{app_id}"
+    try:
+        subprocess.Popen(["explorer.exe", target])
+        return {"ok": True, "app_id": app_id, "target": target}
+    except Exception as exc:
+        event_bus.log("ERROR", "pc_controller", f"Failed launching {target}", exc)
+        return {"ok": False, "app_id": app_id, "target": target, "error": str(exc)}
 
 class PCController:
 
@@ -597,6 +700,20 @@ class PCController:
                 event_bus.log("WARNING", "pc_controller", f"Allowlist open failed for '{key}'", exc)
 
         if sys.platform == "win32":
+            start_hit = find_start_app_id(app_name)
+            if start_hit:
+                launched = launch_start_app(start_hit["app_id"])
+                if launched.get("ok"):
+                    return {
+                        "ok": True,
+                        "app": key,
+                        "method": "start_apps",
+                        "app_id": start_hit["app_id"],
+                        "target": launched["target"],
+                        "message": f"Opened {start_hit['name']}.",
+                    }
+                event_bus.log("WARNING", "pc_controller", f"StartApps launch error for {start_hit['name']}: {launched.get('error')}")
+
             shortcut_roots = [
                 Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
                 Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",

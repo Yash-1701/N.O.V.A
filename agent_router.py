@@ -801,12 +801,52 @@ class AgentRouter:
         raise RuntimeError("All Gemini models failed: " + " | ".join(errors))
 
     def lookup_india_ott_platform(self, title: str) -> Optional[str]:
-        if not self.client or not title.strip():
+        if not title.strip():
+            return None
+        clean_t = title.strip()
+        try:
+            import urllib.request as _urlreq
+
+            safe_q = clean_t.replace("\\", "").replace('"', "")
+            gql = (
+                f'query {{ popularTitles(country:"IN", first:1, filter:{{searchQuery:"{safe_q}"}}) '
+                '{ edges { node { offers(country:"IN", platform:WEB) { package { clearName } } } } } }'
+            )
+            req = _urlreq.Request(
+                "https://apis.justwatch.com/graphql",
+                data=json.dumps({"query": gql}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            )
+            with _urlreq.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            edges = (((data.get("data") or {}).get("popularTitles") or {}).get("edges")) or []
+            if edges:
+                offers = ((edges[0].get("node") or {}).get("offers")) or []
+                for offer in offers:
+                    cname = str(((offer.get("package") or {}).get("clearName")) or "").lower()
+                    if "netflix" in cname:
+                        return "netflix"
+                    if "prime" in cname:
+                        return "prime_video"
+                    if "hotstar" in cname:
+                        return "jiohotstar"
+                    if "jiocinema" in cname or "jio cinema" in cname:
+                        return "jiocinema"
+                    if "zee5" in cname:
+                        return "zee5"
+                    if "sonyliv" in cname or "sony liv" in cname:
+                        return "sonyliv"
+                    if "mx" in cname:
+                        return "mxplayer"
+        except Exception as exc:
+            event_bus.log("INFO", "agent_router", f"JustWatch India lookup fallback for '{clean_t}': {exc}")
+
+        if not self.client:
             return None
         prompt = (
-            f"Which streaming platform in India currently has '{title.strip()}' available to stream? "
+            f"Which streaming platform in India currently has '{clean_t}' available to stream? "
             "Check JustWatch India or official OTT listings. "
-            "Reply with ONLY ONE key from: prime_video, netflix, jiohotstar, zee5, sonyliv, mxplayer, youtube, unknown."
+            "Reply with ONLY ONE key from: prime_video, netflix, jiohotstar, jiocinema, zee5, sonyliv, mxplayer, youtube, unknown."
         )
         for model_name in MODEL_CHAIN:
             if self._model_cooldowns.get(model_name, 0.0) > time.time():
@@ -959,7 +999,7 @@ class AgentRouter:
                 res = {"ok": True, "message": f"[dry_run] find_and_open_file {fq} ({ft or 'any'})", "query": fq, "file_type": ft} if dry_run else pc_controller.find_and_open_file(fq, file_type=ft or None)
 
         if res is None:
-            m_open_app = re.match(r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?P<app>spotify|chrome|google\s+chrome|edge|microsoft\s+edge|brave|discord|whatsapp|vscode|vs\s+code|obs|notepad|calculator|calc|vlc|telegram|slack|steam|paint|explorer|terminal|task\s+manager|settings)(?:\s+app)?$", low)
+            m_open_app = re.match(r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?P<app>spotify|chrome|google\s+chrome|edge|microsoft\s+edge|brave|discord|whatsapp|vscode|vs\s+code|obs|notepad|calculator|calc|vlc|telegram|slack|steam|paint|explorer|terminal|task\s+manager|settings|prime\s+video|amazon\s+prime|netflix|jiohotstar|hotstar|jiocinema)(?:\s+app)?$", low)
             if m_open_app:
                 app_target = m_open_app.group("app").strip()
                 tool_name = "pc_open_app"

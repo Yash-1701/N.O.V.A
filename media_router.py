@@ -636,31 +636,46 @@ def open_media(
 
     if app_check is not None and not app_check.get("installed"):
         app_label = app_check.get("display_name") or display_name
-        fallback_msg = f"Boss, the {app_label} app isn't installed on your laptop, so I opened it in your browser."
+        if clean_title:
+            fallback_msg = f"Boss, {app_label} app isn't installed on your laptop, so I opened {clean_title} on {app_label} in your browser."
+        else:
+            fallback_msg = f"Boss, {app_label} app isn't installed on your laptop, so I opened it in your browser."
+        opened_ok = True
+        if not dry_run:
+            try:
+                opened_ok = bool(webbrowser.open(url))
+            except Exception as exc:
+                opened_ok = False
+                event_bus.log("ERROR", "media_router", f"Browser fallback failed for {url}", exc)
+                fallback_msg = f"Boss, {app_label} app isn't installed and opening the browser failed: {exc}"
         result.update(
             {
-                "ok": True,
+                "ok": opened_ok,
                 "installed": False,
                 "browser_fallback_url": url,
                 "announcement": fallback_msg,
                 "message": fallback_msg,
-                "launch_method": "browser_fallback",
+                "launch_method": "browser_fallback" if opened_ok else "error",
             }
         )
-        if not dry_run:
-            if speak_fn is not None:
-                try:
-                    speak_fn(fallback_msg)
-                except Exception as exc:
-                    event_bus.log("WARNING", "media_router", "Fallback browser speech failed", exc)
-            webbrowser.open(url)
+        if not dry_run and speak_fn is not None:
+            try:
+                speak_fn(fallback_msg)
+            except Exception as exc:
+                event_bus.log("WARNING", "media_router", "Fallback browser speech failed", exc)
         return result
 
     if dry_run:
         if app_check is not None and app_check.get("installed"):
             result["launch_method"] = "native_app"
             result["installed"] = True
-            result["message"] = f"Opening {clean_title} in the installed {display_name} app." if clean_title else f"Opening installed {display_name} app."
+            result["app_id"] = app_check.get("app_id", "")
+            result["target"] = app_check.get("target", "")
+            result["message"] = (
+                f"Opening {clean_title} in the installed {display_name} app ({app_check.get('target', '')})."
+                if clean_title
+                else f"Opening installed {display_name} app ({app_check.get('target', '')})."
+            )
         return result
 
     if speak_fn is not None:
@@ -731,9 +746,12 @@ def open_media(
         if app_launch.get("ok"):
             result["installed"] = True
             result["launch_method"] = "native_app"
+            result["app_id"] = app_launch.get("app_id", "")
+            result["target"] = app_launch.get("target", "")
             result["app_method"] = app_launch.get("method", "app")
             result["message"] = app_launch.get("message") or announcement
             return result
+        event_bus.log("WARNING", "media_router", f"Native launch failed for {display_name}: {app_launch.get('error')}")
 
     launched = False
     if not clean_title and info.get("app_uri") and sys.platform == "win32":

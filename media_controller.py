@@ -116,22 +116,41 @@ class MediaController:
 
         if sys.platform == "win32":
             try:
-                ps_cmd = (
-                    f"Get-AppxPackage | Where-Object {{ $_.Name -match '{sig['appx_pattern']}' }} "
-                    "| Select-Object -First 1 -ExpandProperty PackageFamilyName"
-                )
-                proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                pfn = (proc.stdout or "").strip()
-                if pfn:
-                    res.update({"installed": True, "method": "appx", "package_family": pfn, "target": f"shell:AppsFolder\\{pfn}!App"})
+                from pc_controller import find_start_app_id
+
+                hit = find_start_app_id(key, refresh=force_refresh)
+                if hit:
+                    aid = hit["app_id"]
+                    res.update(
+                        {
+                            "installed": True,
+                            "method": "start_apps",
+                            "app_id": aid,
+                            "name": hit["name"],
+                            "target": f"shell:AppsFolder\\{aid}",
+                        }
+                    )
             except Exception as exc:
-                event_bus.log("WARNING", "media_controller", f"Appx check failed for {key}", exc)
+                event_bus.log("WARNING", "media_controller", f"Get-StartApps check failed for {key}", exc)
+
+            if not res["installed"]:
+                try:
+                    ps_cmd = (
+                        f"Get-AppxPackage | Where-Object {{ $_.Name -match '{sig['appx_pattern']}' }} "
+                        "| Select-Object -First 1 -ExpandProperty PackageFamilyName"
+                    )
+                    proc = subprocess.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    pfn = (proc.stdout or "").strip()
+                    if pfn:
+                        res.update({"installed": True, "method": "appx", "package_family": pfn, "target": f"shell:AppsFolder\\{pfn}!App"})
+                except Exception as exc:
+                    event_bus.log("WARNING", "media_controller", f"Appx check failed for {key}", exc)
 
             if not res["installed"]:
                 shortcut_roots = [
@@ -209,10 +228,18 @@ class MediaController:
             return {"ok": False, "installed": False, "display_name": info.get("display_name", platform)}
         method = info.get("method")
         target = info.get("target", "")
+        app_id = info.get("app_id", "")
         display_name = info.get("display_name", platform)
         try:
             launched = False
-            if method == "appx" and target:
+            if method == "start_apps" and app_id:
+                from pc_controller import launch_start_app
+
+                lr = launch_start_app(app_id)
+                launched = bool(lr.get("ok"))
+                if not launched:
+                    return {"ok": False, "installed": True, "app_id": app_id, "target": target, "error": lr.get("error", "launch failed")}
+            elif method == "appx" and target:
                 subprocess.Popen(["explorer.exe", target])
                 launched = True
             elif method in ("shortcut_or_pwa", "registry_app_path") and target:
@@ -224,14 +251,22 @@ class MediaController:
                         "ok": True,
                         "installed": True,
                         "method": method,
+                        "app_id": app_id,
                         "target": target,
-                        "message": f"Launched installed {display_name} app on your laptop for '{title.strip()}'.",
+                        "message": f"Launched installed {display_name} app ({target}) for '{title.strip()}'.",
                     }
-                return {"ok": True, "installed": True, "method": method, "target": target, "message": f"Launched installed {display_name} app."}
+                return {
+                    "ok": True,
+                    "installed": True,
+                    "method": method,
+                    "app_id": app_id,
+                    "target": target,
+                    "message": f"Launched installed {display_name} app ({target}).",
+                }
         except Exception as exc:
-            event_bus.log("WARNING", "media_controller", f"Launching local app for {platform} failed", exc)
-            return {"ok": False, "installed": True, "error": str(exc)}
-        return {"ok": False, "installed": True, "method": method}
+            event_bus.log("ERROR", "media_controller", f"Launching local app for {platform} failed", exc)
+            return {"ok": False, "installed": True, "target": target, "error": str(exc)}
+        return {"ok": False, "installed": True, "method": method, "target": target}
 
     def _spotify_creds_present(self) -> bool:
         return bool(
