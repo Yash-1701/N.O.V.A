@@ -76,6 +76,9 @@ class NovaRuntime:
         self._webview_window: Any = None
         self._telemetry_stop = threading.Event()
         self._telemetry_thread: Optional[threading.Thread] = None
+        self._dedup_lock = threading.Lock()
+        self._recent_requests: Dict[str, float] = {}
+        self._dedup_window_s: float = 3.5
         self._cached_weather: str = "Syncing weather..."
         self._last_weather_fetch: float = 0.0
         self._started = False
@@ -127,7 +130,25 @@ class NovaRuntime:
         for ws in dead:
             self._ws_clients.discard(ws)
 
+    def _is_duplicate_request(self, text: str) -> bool:
+        key = re.sub(r"\s+", " ", text.lower()).strip()
+        if not key:
+            return True
+        now = time.monotonic()
+        with self._dedup_lock:
+            expired = [k for k, ts in self._recent_requests.items() if now - ts > 15.0]
+            for k in expired:
+                self._recent_requests.pop(k, None)
+            prev = self._recent_requests.get(key)
+            if prev is not None and (now - prev) < self._dedup_window_s:
+                return True
+            self._recent_requests[key] = now
+        return False
+
     def _on_voice_command(self, text: str, source: str) -> None:
+        if self._is_duplicate_request(text):
+            event_bus.log("INFO", "nova_server", f"Ignored duplicate voice transcript: '{text}'")
+            return
         self.wake.touch_session(reason=source)
 
         def _worker() -> None:
@@ -138,6 +159,8 @@ class NovaRuntime:
         threading.Thread(target=_worker, daemon=True, name="NOVA_VoiceTurn").start()
 
     def handle_chat_async(self, text: str, speak: bool = True) -> Dict[str, Any]:
+        if self._is_duplicate_request(text):
+            return {"ok": True, "duplicate": True, "exit": False}
         self.wake.touch_session(reason="chat")
         result = self.agent.process_message(text, source="chat", speak_reply=speak)
         if result.get("exit"):

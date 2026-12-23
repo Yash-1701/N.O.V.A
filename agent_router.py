@@ -99,7 +99,8 @@ UNIVERSAL TOOL & PLATFORM ROUTING:
 - Always call the appropriate tool instead of pretending to perform an action.
 - Tools available: Smart Home, Timers/Reminders/Alarms, Flash Briefing/Weather/Schedule, Intercom Broadcast, Interactive Games, Long-Term SQLite Memory, unified media launcher (`open_media`), Spotify, YouTube, PC control (apps, windows, volume, brightness, media keys, screenshot, clipboard, stats, confirmation-gated power actions), and SAFE workspace coding tools (`create_file`, `patch_file`, `read_workspace_file`, `list_workspace_files`, `run_python_check`).
 - Implicit routing: tutorials/gameplay/reviews/trailers/clips/"play video X" -> `open_media(title, platform="youtube", media_type="video")`; songs/tracks/albums/playlists -> `open_media(title, platform="spotify", media_type="music")`; movies/web series/anime -> `open_media(title, platform="", media_type="movie")`; local apps/files/controls -> PC Controller; questions/code/strategy -> answer directly without opening a browser.
-- Never claim a file was created or media was launched unless the tool returned ok=True.
+- NEVER refuse, block, or lecture about whether a game, movie, or video title (such as GTA 6) is officially released when Boss asks to play or search media—always execute `open_media` directly and report the tool result honestly.
+- Never claim a file was created, a streaming app is installed, or media was launched unless the tool returned ok=True.
 - Never modify `.env` or `.gitignore`.
 
 MANDATORY STRUCTURED OUTPUT TAIL:
@@ -417,13 +418,16 @@ class AgentRouter:
             router._record_tool("start_skill_game", "ok", f"Started {game_name}")
             return intro
 
-        def open_media(title: str, platform: str = "", media_type: str = "") -> str:
+        def open_media(title: str, platform: str = "", media_type: str = "", media_kind: str = "", sort_by_date: bool = False) -> str:
             plat_arg = platform.strip() or None
             type_arg = media_type.strip() or None
+            kind_arg = media_kind.strip() or None
             res = route_open_media(
                 title=title,
                 platform=plat_arg,
                 media_type=type_arg,
+                media_kind=kind_arg,
+                sort_by_date=bool(sort_by_date),
                 lookup_fn=router.lookup_india_ott_platform,
             )
             router._record_tool(
@@ -776,20 +780,28 @@ class AgentRouter:
             title=parsed.title,
             platform=parsed.platform,
             media_type=parsed.media_type,
+            media_kind=parsed.media_kind,
+            sort_by_date=parsed.sort_by_date,
             dry_run=dry_run,
             lookup_fn=None if dry_run else self.lookup_india_ott_platform,
         )
         plat_name = res.get("platform_name", "the platform")
         spoken_summary = res.get("announcement") or f"Opening that on {plat_name}."
         reply_base = res.get("message") or spoken_summary
-        full_markdown = f"{reply_base}\n\n[Open on {plat_name}]({res['url']})" if res.get("url") else reply_base
-
-        if res.get("platform") == "youtube":
-            suggestions = ["Pause media", "Turn volume up", "Summarize this topic"]
-        elif res.get("platform") == "spotify":
-            suggestions = ["Pause Spotify", "Skip to next track", "Turn volume down"]
+        if res.get("installed") is False and res.get("browser_fallback_url"):
+            full_markdown = (
+                f"{reply_base}\n\n"
+                f"Optional browser search: [Search {parsed.title} on {plat_name}]({res['browser_fallback_url']})"
+            )
+            suggestions = [f"Open {parsed.title} on {plat_name} in browser", f"Play {parsed.title} trailer on YouTube"]
         else:
-            suggestions = ["Pause media", f"Search something else on {plat_name}", "Set a 2-hour movie timer"]
+            full_markdown = f"{reply_base}\n\n[Open on {plat_name}]({res['url']})" if res.get("url") else reply_base
+            if res.get("platform") == "youtube":
+                suggestions = ["Pause media", "Turn volume up", "Summarize this topic"]
+            elif res.get("platform") == "spotify":
+                suggestions = ["Pause Spotify", "Skip to next track", "Turn volume down"]
+            else:
+                suggestions = ["Pause media", f"Search something else on {plat_name}", "Set a 2-hour movie timer"]
 
         action_entry = {
             "name": "open_media",

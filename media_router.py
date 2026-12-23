@@ -194,9 +194,21 @@ _NON_MEDIA_PREFIXES = (
     "play trivia", "play riddle", "play riddles", "play game",
 )
 
-_TRAILING_HINGLISH_VERBS = r"(?:\s+(?:chala|chalao|laga|lagao|play\s*karo|play\s*kar|dikha|dikhao|khol|kholo|open\s*karo|dekhna\s*hai|dekhna))?"
-_LEADING_VERBS = r"(?:(?:please|pls|bhai|nova|hey\s+nova|ok\s+nova)\s+)*(?:play|watch|open|stream|search|find|put\s+on|start|chala|chalao|laga|lagao|dikhao)\s+"
+_TRAILING_HINGLISH_VERBS = r"(?:\s+(?:chala|chalao|laga|lagao|baja|bajao|play\s*karo|play\s*kar|dikha|dikhao|khol|kholo|open\s*karo|dekhna\s*hai|dekhna))?"
+_LEADING_VERBS = r"(?:(?:please|pls|bhai|nova|hey\s+nova|ok\s+nova)\s+)*(?:play|watch|open|stream|search|find|put\s+on|start|chala|chalao|laga|lagao|baja|bajao|dikhao)\s+"
 _TRAILING_NOISE = re.compile(r"\s+(?:please|pls|now|for\s+me|yaar|bhai|karo|kar|de|do)$", re.IGNORECASE)
+_RECENCY_RE = re.compile(r"\b(?:latest|newest|new|recent|nayi|naya|taza|abhi)\b", re.IGNORECASE)
+_PLAYLIST_RE = re.compile(r"\b(?:playlist|mix|radio|top\s+songs|best\s+of|hits)\b", re.IGNORECASE)
+_TRACK_RE = re.compile(r"\b(?:song|track|gaana|gana|single|audio)\b", re.IGNORECASE)
+
+_KNOWN_ARTISTS = {
+    "karan aujla", "arijit singh", "diljit dosanjh", "sidhu moose wala", "ap dhillon",
+    "shubh", "honey singh", "yo yo honey singh", "badshah", "raftaar", "krsna", "kr$na",
+    "divine", "eminem", "the weeknd", "weeknd", "drake", "taylor swift", "ed sheeran",
+    "imagine dragons", "billie eilish", "coldplay", "linkin park", "atif aslam",
+    "shreya ghoshal", "sonu nigam", "kk", "pritam", "a r rahman", "ar rahman",
+    "anirudh", "talwiinder", "king", "mc stan", "seedhe maut", "alan walker",
+}
 
 @dataclass
 class MediaRequest:
@@ -205,6 +217,8 @@ class MediaRequest:
     platform: Optional[str]
     action: str
     media_type: Optional[str] = None
+    media_kind: Optional[str] = None
+    sort_by_date: bool = False
     explicit_platform: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -237,11 +251,31 @@ def infer_media_type(title: str, explicit_type: Optional[str] = None) -> Optiona
         return "movie"
     return None
 
+def _infer_media_kind(title: str, raw: str, media_type: Optional[str]) -> Tuple[str, str]:
+    low_raw = raw.lower()
+    low_title = title.lower().strip()
+    if media_type == "video" or infer_media_type(title) == "video":
+        return "video", title
+    if media_type == "movie" or infer_media_type(title) == "movie":
+        return "movie", title
+    if _PLAYLIST_RE.search(low_raw):
+        cleaned = re.sub(r"\s+(?:ki|ke|ka)\s+playlist\b", "", title, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bplaylist\b", "", cleaned, flags=re.IGNORECASE).strip(" ,.-")
+        return "playlist", cleaned or title
+    if _TRACK_RE.search(low_raw):
+        return "track", title
+    if low_title in _KNOWN_ARTISTS:
+        return "artist_playlist", title
+    if media_type == "music":
+        return "track", title
+    return ("track" if media_type == "music" else "video"), title
+
 def _clean_title(title: str) -> str:
     t = re.sub(r"\s+", " ", title.strip(" ,.!?:;\"'"))
     t = re.sub(_LEADING_VERBS, "", t, flags=re.IGNORECASE).strip()
     t = _TRAILING_NOISE.sub("", t).strip(" ,.!?:;\"'")
-    t = re.sub(r"\s+(?:chala|chalao|laga|lagao|dikha|dikhao|khol|kholo)$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"\s+(?:chala|chalao|laga|lagao|baja|bajao|dikha|dikhao|khol|kholo)$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"\s+(?:movie|film)$", "", t, flags=re.IGNORECASE).strip() if not re.match(r"^(?:movie|film)$", t, flags=re.IGNORECASE) else t
     return t
 
 _PRONOUN_REFS = {
@@ -290,25 +324,38 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
     if any(low.startswith(prefix) for prefix in _NON_MEDIA_PREFIXES):
         return None
 
+    m_hp_tail = re.match(
+        rf"^(?P<title>.+?)\s+(?:chala|chalao|laga|lagao|baja|bajao|dikha|dikhao|khol|kholo)\s+(?P<plat>{_PLATFORM_ALT})\s+(?:pe|par|per|p|mein|me|main)$",
+        low,
+        flags=re.IGNORECASE,
+    )
+    if m_hp_tail:
+        plat = resolve_platform_alias(m_hp_tail.group("plat"))
+        raw_chunk = m_hp_tail.group("title")
+        title = _clean_title(raw_chunk)
+        return _build_request(raw, title, plat, explicit_platform=True, hint_text=raw_chunk)
+
     m_hp1 = re.match(
-        rf"^(?P<plat>{_PLATFORM_ALT})\s+(?:pe|par|p|mein|me|main)\s+(?P<title>.+?){_TRAILING_HINGLISH_VERBS}$",
+        rf"^(?P<plat>{_PLATFORM_ALT})\s+(?:pe|par|per|p|mein|me|main)\s+(?P<title>.+?){_TRAILING_HINGLISH_VERBS}$",
         low,
         flags=re.IGNORECASE,
     )
     if m_hp1:
         plat = resolve_platform_alias(m_hp1.group("plat"))
-        title = _clean_title(m_hp1.group("title"))
-        return _build_request(raw, title, plat, explicit_platform=True)
+        raw_chunk = m_hp1.group("title")
+        title = _clean_title(raw_chunk)
+        return _build_request(raw, title, plat, explicit_platform=True, hint_text=raw_chunk)
 
     m_hp2 = re.match(
-        rf"^(?P<title>.+?)\s+(?:pe|par|p|mein|me|main)\s+(?P<plat>{_PLATFORM_ALT}){_TRAILING_HINGLISH_VERBS}$",
+        rf"^(?P<title>.+?)\s+(?:pe|par|per|p|mein|me|main)\s+(?P<plat>{_PLATFORM_ALT}){_TRAILING_HINGLISH_VERBS}$",
         low,
         flags=re.IGNORECASE,
     )
     if m_hp2:
         plat = resolve_platform_alias(m_hp2.group("plat"))
-        title = _clean_title(m_hp2.group("title"))
-        return _build_request(raw, title, plat, explicit_platform=True)
+        raw_chunk = m_hp2.group("title")
+        title = _clean_title(raw_chunk)
+        return _build_request(raw, title, plat, explicit_platform=True, hint_text=raw_chunk)
 
     m_en = re.match(
         rf"^(?:{_LEADING_VERBS})?(?P<title>.+?)\s+(?:on|in|at|via|from)\s+(?P<plat>{_PLATFORM_ALT}){_TRAILING_HINGLISH_VERBS}$",
@@ -317,9 +364,10 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
     )
     if m_en:
         plat = resolve_platform_alias(m_en.group("plat"))
-        title = _clean_title(m_en.group("title"))
+        raw_chunk = m_en.group("title")
+        title = _clean_title(raw_chunk)
         if title and title not in ("help", "info", "account", "login", "price", "cost", "plan", "subscription"):
-            return _build_request(raw, title, plat, explicit_platform=True)
+            return _build_request(raw, title, plat, explicit_platform=True, hint_text=raw_chunk)
 
     m_bare = re.match(
         rf"^(?:open|launch|start|khol|kholo)\s+(?P<plat>{_PLATFORM_ALT})$",
@@ -328,7 +376,7 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
     )
     if m_bare:
         plat = resolve_platform_alias(m_bare.group("plat"))
-        return MediaRequest(raw=raw, title="", platform=plat, action="browse", media_type=None, explicit_platform=True)
+        return MediaRequest(raw=raw, title="", platform=plat, action="browse", media_type=None, media_kind="browse", explicit_platform=True)
 
     m_short = re.match(
         rf"^(?:play|watch|stream|open)\s+(?P<title>.+?)\s+(?P<plat>{_PLATFORM_ALT})$",
@@ -337,8 +385,9 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
     )
     if m_short:
         plat = resolve_platform_alias(m_short.group("plat"))
-        title = _clean_title(m_short.group("title"))
-        return _build_request(raw, title, plat, explicit_platform=True)
+        raw_chunk = m_short.group("title")
+        title = _clean_title(raw_chunk)
+        return _build_request(raw, title, plat, explicit_platform=True, hint_text=raw_chunk)
 
     m_imp = re.match(
         rf"^(?:play|watch|stream|put\s+on|listen\s+to)\s+(?P<title>.+)$",
@@ -351,15 +400,19 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
             clean_t, forced_type = _strip_media_type_prefix(raw_t)
             if clean_t.lower() in _PRONOUN_REFS:
                 return None
-            req = _build_request(raw, clean_t, None, explicit_platform=False)
+            req = _build_request(raw, clean_t, None, explicit_platform=False, hint_text=raw_t)
             if forced_type:
                 req.media_type = forced_type
+                if forced_type == "video":
+                    req.media_kind = "video"
+                elif forced_type == "movie":
+                    req.media_kind = "movie"
             return req
         if raw_t == "music":
-            return MediaRequest(raw=raw, title="", platform="spotify", action="browse", media_type="music", explicit_platform=False)
+            return MediaRequest(raw=raw, title="", platform="spotify", action="browse", media_type="music", media_kind="browse", explicit_platform=False)
 
     m_imp_hi = re.match(
-        r"^(?P<title>.+?)\s+(?:chala|chalao|laga|lagao|play\s+karo|play\s+kar)$",
+        r"^(?P<title>.+?)\s+(?:chala|chalao|laga|lagao|baja|bajao|play\s+karo|play\s+kar)$",
         low,
         flags=re.IGNORECASE,
     )
@@ -367,16 +420,27 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         raw_t = _clean_title(m_imp_hi.group("title"))
         if raw_t and not is_pronoun_reference(raw_t):
             clean_t, forced_type = _strip_media_type_prefix(raw_t)
-            req = _build_request(raw, clean_t, None, explicit_platform=False)
+            req = _build_request(raw, clean_t, None, explicit_platform=False, hint_text=raw_t)
             if forced_type:
                 req.media_type = forced_type
+                if forced_type == "video":
+                    req.media_kind = "video"
+                elif forced_type == "movie":
+                    req.media_kind = "movie"
             return req
 
     return None
 
-def _build_request(raw: str, cleaned_title: str, platform: Optional[str], explicit_platform: bool) -> MediaRequest:
+def _build_request(
+    raw: str,
+    cleaned_title: str,
+    platform: Optional[str],
+    explicit_platform: bool,
+    hint_text: str = "",
+) -> MediaRequest:
     display_title = _recover_casing(raw, cleaned_title)
     low_title = cleaned_title.lower().strip()
+    sort_by_date = bool(_RECENCY_RE.search(raw))
 
     if not low_title or low_title in _BARE_CATEGORY_WORDS:
         cat_type = _BARE_CATEGORY_WORDS.get(low_title, "browse")
@@ -386,16 +450,23 @@ def _build_request(raw: str, cleaned_title: str, platform: Optional[str], explic
             platform=platform,
             action="browse",
             media_type=None if cat_type == "browse" else cat_type,
+            media_kind="browse",
+            sort_by_date=sort_by_date,
             explicit_platform=explicit_platform,
         )
 
-    m_type = infer_media_type(cleaned_title)
+    m_type = infer_media_type(hint_text or cleaned_title)
+    m_kind, refined_title = _infer_media_kind(display_title, raw, m_type)
+    if m_kind in ("artist_playlist", "playlist") and not m_type:
+        m_type = "music"
     return MediaRequest(
         raw=raw,
-        title=display_title,
+        title=refined_title,
         platform=platform,
         action="play",
         media_type=m_type,
+        media_kind=m_kind,
+        sort_by_date=sort_by_date,
         explicit_platform=explicit_platform,
     )
 
@@ -457,6 +528,8 @@ def should_auto_dispatch_media(parsed: Optional[MediaRequest]) -> bool:
         return True
     if is_pronoun_reference(parsed.raw):
         return False
+    if parsed.media_kind in ("video", "artist_playlist", "playlist", "track") and bool(parsed.title):
+        return True
     if parsed.media_type in ("video", "music") and bool(parsed.title):
         return True
     return False
@@ -478,24 +551,49 @@ def open_media(
     platform: Optional[str] = None,
     media_type: Optional[str] = None,
     *,
+    media_kind: Optional[str] = None,
+    sort_by_date: bool = False,
     auto_play: bool = False,
     dry_run: bool = False,
+    check_app: bool = True,
     lookup_fn: Optional[Callable[[str], Optional[str]]] = None,
     speak_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     clean_title = (title or "").strip()
+    eff_kind = media_kind
+    if not eff_kind:
+        if media_type == "music":
+            eff_kind = "artist_playlist" if clean_title.lower() in _KNOWN_ARTISTS else "track"
+        elif media_type == "video":
+            eff_kind = "video"
+        elif media_type == "movie":
+            eff_kind = "movie"
     canon_platform, reason = resolve_platform_for_request(
         clean_title,
         platform=platform,
-        media_type=media_type,
+        media_type=media_type or ("music" if eff_kind in ("playlist", "artist_playlist", "track") else None),
         lookup_fn=lookup_fn,
     )
     info = PLATFORM_REGISTRY[canon_platform]
     display_name = info["display_name"]
-    url = build_platform_url(canon_platform, clean_title, media_type=media_type)
+    search_query_for_url = clean_title
+    if canon_platform == "spotify" and eff_kind in ("playlist", "artist_playlist") and clean_title and "playlist" not in clean_title.lower():
+        search_query_for_url = f"{clean_title} playlist"
+    url = build_platform_url(canon_platform, search_query_for_url, media_type=media_type)
+    if canon_platform == "youtube" and sort_by_date and clean_title:
+        url = f"{url}&sp=CAI%3D"
+
+    app_check: Optional[Dict[str, Any]] = None
+    if check_app and canon_platform in ("prime_video", "netflix", "jiohotstar"):
+        app_check = media_controller.check_platform_installed(canon_platform)
 
     if clean_title:
-        announcement = f"Opening {clean_title} on {display_name}."
+        if canon_platform == "spotify" and eff_kind in ("playlist", "artist_playlist"):
+            announcement = f"Opening {clean_title} playlist on {display_name}."
+        elif canon_platform == "youtube" and sort_by_date:
+            announcement = f"Opening the latest video for {clean_title} on YouTube."
+        else:
+            announcement = f"Opening {clean_title} on {display_name}."
     elif media_type == "movie":
         announcement = f"Opening {display_name} movies, Boss."
     else:
@@ -508,10 +606,33 @@ def open_media(
         "platform_name": display_name,
         "reason": reason,
         "media_type": infer_media_type(clean_title, media_type),
+        "media_kind": eff_kind or "unknown",
+        "sort_by_date": sort_by_date,
         "url": url,
         "announcement": announcement,
+        "app_installed": app_check.get("installed") if app_check is not None else None,
         "launch_method": "dry_run" if dry_run else "browser",
     }
+
+    if app_check is not None and not app_check.get("installed"):
+        app_label = app_check.get("display_name") or display_name
+        missing_msg = f"Boss, {app_label} is not installed on your laptop."
+        result.update(
+            {
+                "ok": False,
+                "installed": False,
+                "browser_fallback_url": url,
+                "announcement": missing_msg,
+                "message": missing_msg,
+                "launch_method": "missing_app",
+            }
+        )
+        if not dry_run and speak_fn is not None:
+            try:
+                speak_fn(missing_msg)
+            except Exception as exc:
+                event_bus.log("WARNING", "media_router", "Missing app speech failed", exc)
+        return result
 
     if dry_run:
         return result
@@ -522,12 +643,12 @@ def open_media(
         except Exception as exc:
             event_bus.log("WARNING", "media_router", "Announcement speech failed", exc)
 
-    event_bus.log("INFO", "media_router", f"{announcement} (reason={reason})")
+    event_bus.log("INFO", "media_router", f"{announcement} (reason={reason}, kind={eff_kind})")
 
     if canon_platform == "youtube":
         if clean_title:
             try:
-                yt_res = media_controller.play_youtube(clean_title, open_video=True)
+                yt_res = media_controller.play_youtube(clean_title, open_video=True, sort_by_date=sort_by_date)
                 result["ok"] = bool(yt_res.get("ok"))
                 result["url"] = (yt_res.get("top") or {}).get("url") or yt_res.get("url") or url
                 result["launch_method"] = yt_res.get("launched_via", "browser")
@@ -547,10 +668,11 @@ def open_media(
 
     if canon_platform == "spotify":
         if clean_title:
-            sp_res = media_controller.spotify_control("play", query=clean_title)
+            sp_kind = eff_kind if eff_kind in ("playlist", "artist_playlist", "track") else "track"
+            sp_res = media_controller.spotify_control("play", query=clean_title, media_kind=sp_kind)
             if sp_res.get("ok"):
                 result["launch_method"] = sp_res.get("mode", "spotify")
-                result["url"] = sp_res.get("uri") or url
+                result["url"] = sp_res.get("web_url") or sp_res.get("uri") or url
                 result["message"] = sp_res.get("message", announcement)
                 return result
             if reason == "inferred_music":
@@ -579,7 +701,12 @@ def open_media(
         return result
 
     launched = False
-    if not clean_title and info.get("app_uri") and sys.platform == "win32":
+    if app_check is not None and app_check.get("installed") and not clean_title:
+        app_launch = media_controller.launch_installed_app(canon_platform)
+        if app_launch.get("ok"):
+            result["launch_method"] = app_launch.get("method", "installed_app")
+            launched = True
+    elif not clean_title and info.get("app_uri") and sys.platform == "win32":
         try:
             os.startfile(info["app_uri"])
             result["launch_method"] = "app_uri"
@@ -588,8 +715,10 @@ def open_media(
             event_bus.log("WARNING", "media_router", f"App URI launch failed for {display_name}; using browser", exc)
 
     if not launched:
+        if app_check is not None and app_check.get("installed"):
+            media_controller.launch_installed_app(canon_platform)
         webbrowser.open(url)
-        result["launch_method"] = "browser"
+        result["launch_method"] = "installed_app_and_browser" if (app_check and app_check.get("installed")) else "browser"
 
     if auto_play and clean_title:
         result["autoplay_sent"] = _maybe_best_effort_autoplay(canon_platform)
