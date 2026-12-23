@@ -1,4 +1,3 @@
-"""Thread-safe event bus & visible logger shared by all N.O.V.A. subsystems."""
 from __future__ import annotations
 
 import datetime
@@ -11,9 +10,7 @@ EventListener = Callable[[Dict[str, Any]], None]
 
 VALID_STATES = {"idle", "listening", "thinking", "speaking", "error"}
 
-
 class NovaEventBus:
-    """Broadcasts state changes, messages, tool events, code artifacts, and errors."""
 
     def __init__(self, max_history: int = 200) -> None:
         self._lock = threading.RLock()
@@ -72,7 +69,6 @@ class NovaEventBus:
         self.emit("state", {"state": state, "detail": self._state_detail})
 
     def log(self, level: str, source: str, message: str, exc: Optional[BaseException] = None) -> Dict[str, Any]:
-        """Logs visibly to BOTH console and the UI event stream."""
         level_up = level.upper()
         detail = message
         if exc is not None:
@@ -175,6 +171,5 @@ class NovaEventBus:
                 "code_artifacts": list(self._code_artifacts),
                 "pending_confirmations": list(self._pending_confirmations.values()),
             }
-
 
 event_bus = NovaEventBus()

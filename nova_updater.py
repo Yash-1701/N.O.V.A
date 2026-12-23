@@ -4,7 +4,7 @@ import time
 
 def update_nova_dependencies():
     print("Initiating N.O.V.A. Core Dependency Updater...\n")
-    
+
     dependencies = [
         "pyttsx3",
         "SpeechRecognition",
@@ -33,7 +33,7 @@ def update_nova_dependencies():
         except subprocess.CalledProcessError:
             print(f"    [-] FAILED to update {package}.\n")
             failed_packages.append(package)
-            
+
     print("==================================================")
     if not failed_packages:
         print("All N.O.V.A. core modules have been successfully updated, Boss.")

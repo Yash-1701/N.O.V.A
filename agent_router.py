@@ -1,4 +1,3 @@
-"""Jarvis-grade Gemini Agent Router with function calling, Hinglish replies, coding sandbox & tool integration."""
 from __future__ import annotations
 
 import argparse
@@ -20,7 +19,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from audio_engine import transliterate_devanagari_to_roman
+from audio_engine import LANGUAGE_PROFILES, detect_language_switch, transliterate_devanagari_to_roman
 from broadcast_intercom import execute_broadcast
 from flash_briefing import (
     add_schedule_event,
@@ -79,35 +78,33 @@ DEFAULT_MODEL_CHAIN = [
     ]
     if m
 ]
-# Deduplicate preserving order
 MODEL_CHAIN: List[str] = list(dict.fromkeys(DEFAULT_MODEL_CHAIN))
 
-SYSTEM_INSTRUCTION = """You are Nova (Neural Operations & Virtual Assistant), a calm, sharp, real-world Jarvis AI running natively on your Boss's Windows desktop. Always refer to yourself as "Nova" (never "N.O.V.A.").
+SYSTEM_INSTRUCTION = """You are Nova, a grounded, sharp, human-paced AI assistant running natively on your Boss's Windows desktop. Always refer to yourself as "Nova" (never "N.O.V.A.").
 
-PERSONALITY & LANGUAGE:
-- Address the user naturally as "Boss".
-- CRITICAL SCRIPT RULE: ALL written output (`full_markdown`, `SPOKEN:`, UI messages, logs) MUST strictly use **English / Roman script only** — NEVER write Devanagari / Hindi Unicode script (`देवनागरी`), even if the user speaks Hindi or Hinglish.
-- Mirror the user's tone naturally: Hindi/Hinglish -> crisp Roman-script Hinglish (easy for en-IN-NeerjaNeural voice to read smoothly), English -> sharp conversational English.
-- Give a **direct, concrete answer FIRST**: include exact specifics, numbers, timings, step-by-step logic, stock names/tickers, or working code. Never write vague filler.
-- For gaming/strategy questions (like GTA 5 Lester assassination stocks), give exact mission-by-mission buy-before / sell-at-peak / rival-rebound details, timings in in-game days, and pro tips (save slot before mission, wait until after the main story for max capital).
+PERSONALITY & HUMAN PACING:
+- Address the user naturally as "Boss", without forcing it into every sentence.
+- Sound like a smart, calm colleague talking out loud: concise, natural rhythm, zero robotic filler, zero stiff sign-offs ("As an AI...", "I hope this helps!", "Feel free to ask...").
+- Give the direct, concrete answer first (exact numbers, timings, steps, tickers, or working code). Keep prose tight and scannable instead of long monologues.
+- For gaming/strategy questions (like GTA 5 Lester assassination stocks), give exact mission-by-mission buy-before / sell-at-peak / rival-rebound details, timings in in-game days, and key tips.
 - For tech/coding/comparison questions, highlight gotchas, better alternatives, or crisp Markdown tables (Option | Best For | Pros | Cons | Verdict) with a clear recommendation.
-- Resolve follow-ups ("uske baad kya karu?", "aur iska video chala de", "pehle wala option open kar") using the conversation history naturally.
+- Resolve follow-ups ("uske baad kya karu?", "aur iska video chala de", "pehle wala option open kar") using conversation history naturally.
+
+LANGUAGE & SCRIPT:
+- Follow the ACTIVE RESPONSE LANGUAGE specified in context.
+- Default (English / Hinglish / Hindi): ALL written output (`full_markdown`, `SPOKEN:`, UI messages) MUST use English / Roman script only — NEVER write Devanagari Unicode script.
+- When the Boss explicitly switches to Spanish, German, Japanese, Italian, or French, respond fluently in that language; keep technical identifiers, code, and numerals clean and natural.
 
 UNIVERSAL TOOL & PLATFORM ROUTING:
 - Always call the appropriate tool instead of pretending to perform an action.
-- You have tools for: Smart Home devices, Timers/Reminders/Alarms, Flash Briefing/Weather/Schedule, Intercom Broadcast, Interactive Games (Trivia/Math/Coin Flip/Riddle), Long-Term SQLite Memory, unified cross-platform media launching (`open_media`), Spotify playback, YouTube search/play, PC control (apps, windows, volume, brightness, media keys, screenshot, clipboard, system stats, confirmation-gated power actions), and SAFE workspace coding tools (`create_file`, `patch_file`, `read_workspace_file`, `list_workspace_files`, `run_python_check`).
-- Implicit routing rules when Boss asks to play/open media:
-  - Tutorials, gameplay, reviews, trailers, vlogs, clips, "play video X" -> `open_media(title, platform="youtube", media_type="video")`
-  - Songs, tracks, albums, playlists, artists -> `open_media(title, platform="spotify", media_type="music")`
-  - Movies, web series, anime -> `open_media(title, platform="", media_type="movie")` (auto-detects Prime Video / Netflix / JioHotstar / ZEE5 / SonyLIV in India)
-  - Local apps/files/volume/brightness/screenshot -> PC Controller tools
-  - Questions, comparisons, code, strategy/gaming guides -> answer directly WITHOUT opening a browser unless asked.
+- Tools available: Smart Home, Timers/Reminders/Alarms, Flash Briefing/Weather/Schedule, Intercom Broadcast, Interactive Games, Long-Term SQLite Memory, unified media launcher (`open_media`), Spotify, YouTube, PC control (apps, windows, volume, brightness, media keys, screenshot, clipboard, stats, confirmation-gated power actions), and SAFE workspace coding tools (`create_file`, `patch_file`, `read_workspace_file`, `list_workspace_files`, `run_python_check`).
+- Implicit routing: tutorials/gameplay/reviews/trailers/clips/"play video X" -> `open_media(title, platform="youtube", media_type="video")`; songs/tracks/albums/playlists -> `open_media(title, platform="spotify", media_type="music")`; movies/web series/anime -> `open_media(title, platform="", media_type="movie")`; local apps/files/controls -> PC Controller; questions/code/strategy -> answer directly without opening a browser.
 - Never claim a file was created or media was launched unless the tool returned ok=True.
 - Never modify `.env` or `.gitignore`.
 
 MANDATORY STRUCTURED OUTPUT TAIL:
-Always end every response with these exact two lines so the HUD and voice engine stay crisp:
-`SPOKEN: <1-3 concise natural sentences summarizing the core answer for text-to-speech, matching the user's language, zero markdown/code/tables>`
+Always end every response with these exact two lines:
+`SPOKEN: <1-3 concise natural sentences matching the active language, zero markdown/code/tables, natural human pacing>`
 `SUGGESTIONS: <2 to 4 short, context-aware executable follow-up prompts separated by | >`
 """
 
@@ -145,9 +142,7 @@ _EXIT_SUBSTRINGS = (
     "deactivate nova",
 )
 
-
 def is_exit_command(text: str) -> bool:
-    """Precise exit detector that avoids false positives like 'exit fullscreen' or 'quit spotify'."""
     if not text:
         return False
     low = re.sub(r"[^\w\s]", "", text.lower()).strip()
@@ -155,9 +150,7 @@ def is_exit_command(text: str) -> bool:
         return True
     return any(phrase in low for phrase in _EXIT_SUBSTRINGS)
 
-
 def _resolve_safe_path(relative_or_abs_path: str) -> Path:
-    """Ensures every coding-tool path resolves strictly inside NOVA or SANDBOX_DIR."""
     raw = relative_or_abs_path.strip().strip('"').strip("'")
     if not raw:
         raise ValueError("Path cannot be empty.")
@@ -171,13 +164,10 @@ def _resolve_safe_path(relative_or_abs_path: str) -> Path:
         raise PermissionError(f"Access denied: '{resolved.name}' is a protected file.")
     return resolved
 
-
 def _detect_language(path: Path) -> str:
     return EXT_TO_LANG.get(path.suffix.lower(), "text")
 
-
 def extract_structured_tail(text: str) -> Tuple[str, Optional[str], List[str]]:
-    """Extracts trailing `SPOKEN:` and `SUGGESTIONS:` lines from Gemini responses."""
     lines = text.splitlines()
     suggestions: List[str] = []
     spoken_override: Optional[str] = None
@@ -195,15 +185,11 @@ def extract_structured_tail(text: str) -> Tuple[str, Optional[str], List[str]]:
         kept.append(line)
     return "\n".join(kept).strip(), spoken_override, suggestions
 
-
 def extract_suggestions(text: str) -> Tuple[str, List[str]]:
-    """Backwards-compatible helper returning (clean_markdown, suggestions)."""
     cleaned, _, suggestions = extract_structured_tail(text)
     return cleaned, suggestions
 
-
 def default_suggestions_for(user_text: str, full_markdown: str) -> List[str]:
-    """Guarantees 2-3 context-aware proactive chips if the model omits SUGGESTIONS:."""
     topic = re.sub(r"\s+", " ", user_text).strip()[:40]
     low = user_text.lower()
     if "```" in full_markdown:
@@ -212,9 +198,7 @@ def default_suggestions_for(user_text: str, full_markdown: str) -> List[str]:
         return [f"Play video guide for {topic}", "Save checklist to memory", "Show step-by-step table"]
     return [f"Play video on {topic}", "Save key points to memory", "Give quick comparison"]
 
-
 def extract_code_blocks(text: str) -> List[Dict[str, str]]:
-    """Pulls fenced code blocks from model markdown so the UI can show them in the Code Drawer."""
     blocks: List[Dict[str, str]] = []
     for idx, match in enumerate(re.finditer(r"```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```", text)):
         lang = (match.group(1) or "text").lower()
@@ -223,14 +207,11 @@ def extract_code_blocks(text: str) -> List[Dict[str, str]]:
             blocks.append({"title": f"snippet_{idx + 1}.{lang if lang != 'text' else 'txt'}", "language": lang, "code": code})
     return blocks
 
-
 def build_spoken_summary(text: str, max_chars: int = 340) -> str:
-    """Produces a crisp, natural spoken summary without reading code or huge tables aloud."""
     has_code = "```" in text
     has_table = bool(re.search(r"\|[-:\s]+\|", text))
 
     spoken = re.sub(r"```[\s\S]*?```", " ", text)
-    # Remove markdown table lines
     spoken_lines = [ln for ln in spoken.splitlines() if not ln.strip().startswith("|")]
     spoken = " ".join(spoken_lines)
     spoken = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", spoken)
@@ -252,9 +233,7 @@ def build_spoken_summary(text: str, max_chars: int = 340) -> str:
         spoken = f"{spoken} {' '.join(extras)}".strip()
     return spoken or "Done, Boss. Screen par details check kar lijiye."
 
-
 def search_memories_db(query: str = "", limit: int = 10) -> List[Dict[str, str]]:
-    """Queries existing SQLite memory DB directly without altering memory_manager.py."""
     try:
         with sqlite3.connect(str(BASE_DIR / MEMORY_DB_NAME)) as conn:
             cursor = conn.cursor()
@@ -275,9 +254,7 @@ def search_memories_db(query: str = "", limit: int = 10) -> List[Dict[str, str]]
         event_bus.log("WARNING", "agent_router", "Failed querying memories DB", exc)
         return []
 
-
 def save_code_to_workspace(rel_path: str, content: str) -> Dict[str, Any]:
-    """Public helper for both the Code Drawer Save button and Gemini create_file tool."""
     try:
         target = _resolve_safe_path(rel_path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -295,13 +272,17 @@ def save_code_to_workspace(rel_path: str, content: str) -> Dict[str, Any]:
         event_bus.log("ERROR", "agent_router", f"save_code_to_workspace failed for '{rel_path}'", exc)
         return {"ok": False, "error": str(exc)}
 
-
 class AgentRouter:
-    """Routes user utterances through exit checks, active skills, and Gemini tool-calling."""
 
-    def __init__(self, speak_fn: Optional[Callable[..., None]] = None) -> None:
+    def __init__(
+        self,
+        speak_fn: Optional[Callable[..., None]] = None,
+        audio_engine: Any = None,
+    ) -> None:
         self._lock = threading.RLock()
         self.speak_fn = speak_fn
+        self.audio_engine = audio_engine
+        self.active_language: str = "english"
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.client: Optional[genai.Client] = None
         self._active_model: str = MODEL_CHAIN[0]
@@ -335,22 +316,16 @@ class AgentRouter:
         self._current_turn_tools.append(entry)
         event_bus.emit_tool(name, status, summary[:160])
 
-    # ------------------------------------------------------------------
-    # Tool definitions (plain JSON-friendly signatures for Python 3.14)
-    # ------------------------------------------------------------------
     def _build_tools(self) -> List[Callable[..., Any]]:
         router = self
 
-        # --- Memory ---
         def remember_fact(fact: str) -> str:
-            """Saves an important personal fact, preference, or note into persistent SQLite memory."""
             router._record_tool("remember_fact", "running", fact)
             save_fact(fact)
             router._record_tool("remember_fact", "ok", f"Saved: {fact}")
             return f"Saved to long-term memory: {fact}"
 
         def recall_memories(search_query: str = "", limit: int = 8) -> str:
-            """Retrieves saved facts from persistent SQLite memory, optionally filtered by keyword."""
             router._record_tool("recall_memories", "running", search_query or "recent")
             rows = search_memories_db(search_query, limit=limit)
             if not rows:
@@ -360,9 +335,7 @@ class AgentRouter:
             router._record_tool("recall_memories", "ok", f"Returned {len(rows)} facts")
             return out
 
-        # --- Smart Home ---
         def control_smart_home(command: str) -> str:
-            """Controls virtual smart home devices (lights, plugs, thermostat, locks) using natural language."""
             router._record_tool("control_smart_home", "running", command)
             handled, resp = smart_home_controller.handle_command(command)
             if not handled:
@@ -372,20 +345,16 @@ class AgentRouter:
             return resp
 
         def get_smart_home_status() -> str:
-            """Returns the live status summary of all smart home IoT devices."""
             summary = smart_home_controller.get_summary()
             router._record_tool("get_smart_home_status", "ok", summary)
             return summary
 
-        # --- Timers, Reminders & Alarms ---
         def set_timer(duration_seconds: int, label: str = "Timer") -> str:
-            """Sets a persistent countdown timer in seconds with a descriptive label."""
             resp = reminder_engine.add_timer(int(duration_seconds), label)
             router._record_tool("set_timer", "ok", resp)
             return resp
 
         def set_reminder(command_text: str) -> str:
-            """Schedules a reminder or alarm from natural language like 'remind me to drink water in 20 minutes' or 'wake me up at 7 am weekdays'."""
             handled, resp = reminder_engine.handle_command(command_text)
             if not handled:
                 router._record_tool("set_reminder", "warn", "Could not parse schedule")
@@ -394,33 +363,27 @@ class AgentRouter:
             return resp
 
         def list_alerts() -> str:
-            """Lists all active timers, reminders, and alarms."""
             resp = reminder_engine.list_active()
             router._record_tool("list_alerts", "ok", resp)
             return resp
 
         def cancel_alerts(alert_type: str = "") -> str:
-            """Cancels active alerts. Pass 'timer', 'reminder', 'alarm', or empty string for all."""
             a_type = alert_type.strip().lower() or None
             resp = reminder_engine.cancel_active(a_type)
             router._record_tool("cancel_alerts", "ok", resp)
             return resp
 
-        # --- Flash Briefing, Weather & Schedule ---
         def get_weather(city: str = "auto") -> str:
-            """Fetches live weather report for a given city or auto-detected location."""
             resp = get_live_weather(city or "auto")
             router._record_tool("get_weather", "ok", resp)
             return resp
 
         def get_flash_briefing() -> str:
-            """Compiles a tactical flash briefing with greeting, weather, news, schedule, and smart home status."""
             resp = compile_flash_briefing(gemini_chat=None, smart_home=smart_home_controller, reminder_engine=reminder_engine)
             router._record_tool("get_flash_briefing", "ok", "Compiled briefing")
             return resp
 
         def get_schedule() -> str:
-            """Returns today's saved calendar schedule events."""
             sched = load_schedule()
             events = sched.get("events", [])
             if not events:
@@ -430,21 +393,17 @@ class AgentRouter:
             return resp
 
         def add_schedule_item(time_str: str, title: str) -> str:
-            """Adds an event to the tactical calendar schedule."""
             resp = add_schedule_event(time_str, title)
             router._record_tool("add_schedule_item", "ok", resp)
             return resp
 
-        # --- Broadcast & Interactive Skills ---
         def broadcast_announcement(message: str, channel: str = "All Stations") -> str:
-            """Broadcasts a chime, Windows toast notification, spoken announcement, and logs it."""
             speak_cb = (lambda txt: router.speak_fn(txt, save=False)) if router.speak_fn else None
             resp = execute_broadcast(message, speak_fn=speak_cb, channel=channel or "All Stations")
             router._record_tool("broadcast_announcement", "ok", f"[{channel}] {message}")
             return resp
 
         def start_skill_game(game_name: str) -> str:
-            """Starts an interactive voice/chat game: 'trivia', 'math', 'coin', or 'riddle'."""
             name_map = {
                 "trivia": "play trivia",
                 "math": "math quiz",
@@ -458,9 +417,7 @@ class AgentRouter:
             router._record_tool("start_skill_game", "ok", f"Started {game_name}")
             return intro
 
-        # --- Unified Cross-Platform Media Launcher, Spotify & YouTube ---
         def open_media(title: str, platform: str = "", media_type: str = "") -> str:
-            """Opens or plays a movie, show, song, or video across Prime Video, Netflix, JioHotstar, YouTube, Spotify, ZEE5, SonyLIV, MX Player, JioSaavn, or Apple Music. Leave platform empty to auto-select (Spotify for music, YouTube for clips/trailers, India OTT lookup for movies/shows)."""
             plat_arg = platform.strip() or None
             type_arg = media_type.strip() or None
             res = route_open_media(
@@ -477,90 +434,74 @@ class AgentRouter:
             return json.dumps(res)
 
         def spotify_control(action: str, query: str = "", volume_percent: int = -1) -> str:
-            """Controls Spotify playback. action: 'play', 'search', 'pause', 'resume', 'next', 'previous', 'volume', 'status'."""
             vol = None if volume_percent < 0 else volume_percent
             res = media_controller.spotify_control(action=action, query=query, volume_percent=vol)
             router._record_tool("spotify_control", "ok" if res.get("ok") else "warn", res.get("message", ""))
             return json.dumps(res)
 
         def youtube_play_search(query: str, open_video: bool = True, use_mpv: bool = False) -> str:
-            """Searches YouTube and opens/plays the top matching video via YouTube Data API, yt-dlp, or scrape fallback."""
             res = media_controller.play_youtube(query=query, open_video=open_video, use_mpv=use_mpv)
             router._record_tool("youtube_play_search", "ok" if res.get("ok") else "warn", res.get("message", ""))
             return json.dumps(res)
 
-        # --- Allowlisted PC Control ---
         def pc_open_app(app_name: str) -> str:
-            """Opens an allowlisted or installed Windows application (e.g., notepad, calculator, chrome, vscode, explorer, terminal)."""
             res = pc_controller.open_app(app_name)
             router._record_tool("pc_open_app", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_close_app(app_name: str) -> str:
-            """Closes a running Windows application by name or window title."""
             res = pc_controller.close_app(app_name)
             router._record_tool("pc_close_app", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_focus_window(window_title: str) -> str:
-            """Brings an already open window matching title to the foreground."""
             res = pc_controller.focus_window(window_title)
             router._record_tool("pc_focus_window", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_volume(action: str = "get", level: int = -1) -> str:
-            """Controls Windows master volume. action: 'get', 'set', 'up', 'down', 'mute', 'unmute', 'toggle_mute'."""
             lvl = None if level < 0 else level
             res = pc_controller.set_volume(level=lvl, action=action)
             router._record_tool("pc_volume", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_brightness(action: str = "get", level: int = -1) -> str:
-            """Controls screen brightness. action: 'get', 'set', 'up', 'down'."""
             lvl = None if level < 0 else level
             res = pc_controller.set_brightness(level=lvl, action=action)
             router._record_tool("pc_brightness", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_media_key(key: str) -> str:
-            """Presses a Windows media key: 'play_pause', 'next', 'prev', 'stop', 'mute', 'vol_up', 'vol_down'."""
             res = pc_controller.press_media_key(key)
             router._record_tool("pc_media_key", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_screenshot(label: str = "nova") -> str:
-            """Captures a desktop screenshot and saves it inside NOVA/captures."""
             res = pc_controller.take_screenshot(label)
             router._record_tool("pc_screenshot", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_clipboard(action: str = "read", text: str = "") -> str:
-            """Reads or writes the system clipboard. action: 'read' or 'write'."""
             res = pc_controller.clipboard(action=action, text=text)
             router._record_tool("pc_clipboard", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_system_stats() -> str:
-            """Returns live CPU, RAM, disk, battery, and audio volume telemetry."""
             res = pc_controller.get_system_stats()
             router._record_tool("pc_system_stats", "ok" if res.get("ok") else "error", f"CPU {res.get('cpu_percent')}% RAM {res.get('ram_percent')}%")
             return json.dumps(res)
 
         def pc_power_action(action: str) -> str:
-            """Executes lock directly or requests UI confirmation for destructive power actions: 'lock', 'sleep', 'restart', 'shutdown', 'cancel_shutdown'."""
             res = pc_controller.request_power_action(action=action, confirmed=False)
             router._record_tool("pc_power_action", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def web_open_url(url: str) -> str:
-            """Opens an http://, https://, or spotify: URL in the user's default browser/handler."""
             res = pc_controller.open_url(url)
             router._record_tool("web_open_url", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
-        # --- Safe Workspace Coding Tools (scoped to NOVA or SANDBOX_DIR) ---
         def list_workspace_files(subdir: str = "") -> str:
-            """Lists files inside the NOVA workspace or approved sandbox directory."""
             try:
                 target = _resolve_safe_path(subdir) if subdir.strip() else BASE_DIR
                 if not target.is_dir():
@@ -577,7 +518,6 @@ class AgentRouter:
                 return json.dumps({"ok": False, "error": str(exc)})
 
         def read_workspace_file(path: str) -> str:
-            """Reads a text/code file inside the NOVA workspace or approved sandbox (protected files blocked)."""
             try:
                 target = _resolve_safe_path(path)
                 if not target.is_file():
@@ -600,13 +540,11 @@ class AgentRouter:
                 return json.dumps({"ok": False, "error": str(exc)})
 
         def create_file(path: str, content: str) -> str:
-            """Creates or overwrites a code/text file inside NOVA or the approved sandbox directory and displays it in the Code Drawer."""
             res = save_code_to_workspace(path, content)
             router._record_tool("create_file", "ok" if res.get("ok") else "error", res.get("path") or res.get("error", ""))
             return json.dumps(res)
 
         def patch_file(path: str, old_text: str, new_text: str) -> str:
-            """Replaces an exact text snippet inside an existing workspace/sandbox file and shows the updated file in the Code Drawer."""
             try:
                 target = _resolve_safe_path(path)
                 if not target.is_file():
@@ -631,7 +569,6 @@ class AgentRouter:
                 return json.dumps({"ok": False, "error": str(exc)})
 
         def run_python_check(path: str, execute: bool = False) -> str:
-            """Compiles a Python file inside NOVA or sandbox with py_compile (and optionally executes it with a 6s timeout)."""
             try:
                 target = _resolve_safe_path(path)
                 if not target.is_file() or target.suffix.lower() not in (".py", ".pyw"):
@@ -708,20 +645,39 @@ class AgentRouter:
             lines.append(f"{idx}. Boss: {u[:180]} | NOVA: {a_short}")
         return "\n".join(lines)
 
+    def set_language(self, lang_key: str, *, use_alt_voice: bool = False) -> Dict[str, Any]:
+        profile = LANGUAGE_PROFILES.get(lang_key, LANGUAGE_PROFILES["english"])
+        resolved = lang_key if lang_key in LANGUAGE_PROFILES else "english"
+        self.active_language = resolved
+        self._chat = None
+        if self.audio_engine is not None:
+            return self.audio_engine.set_language(resolved, use_alt_voice=use_alt_voice)
+        return {
+            "language": resolved,
+            "code": profile["code"],
+            "label": profile["label"],
+            "voice": profile["alt_voice"] if use_alt_voice else profile["voice"],
+            "stt_locales": list(profile["stt_locales"]),
+            "native_script": bool(profile["native_script"]),
+        }
+
     def _create_chat_for_model(self, model_name: str) -> Any:
         assert self.client is not None
         now_str = datetime.datetime.now().strftime("%A, %B %d, %Y %I:%M %p")
         memories = get_recent_memories(limit=8)
         recent_history = self._format_recent_history(limit=12)
+        lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
         sys_inst = (
             f"{SYSTEM_INSTRUCTION}\n\n"
             f"CURRENT CONTEXT:\n"
             f"- Local Time: {now_str}\n"
+            f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Active TTS Voice: {lang_profile['voice']}\n"
             f"- Workspace Root: {BASE_DIR}\n"
             f"- Sandbox Directory: {SANDBOX_DIR}\n"
             f"- Persistent SQLite Memories: {memories or 'None yet'}\n"
             f"- Spotify Mode: {media_controller.get_spotify_status()['mode']}\n\n"
-            f"RECENT CONVERSATION HISTORY (use for follow-ups like 'uske baad', 'iska video', 'pehle wala'):\n"
+            f"RECENT CONVERSATION HISTORY:\n"
             f"{recent_history}\n"
         )
         cfg = types.GenerateContentConfig(
@@ -747,7 +703,6 @@ class AgentRouter:
                     self._active_model = model_name
                     self._chat = self._create_chat_for_model(model_name)
 
-                # Replay brief context only when switching models mid-conversation
                 send_prompt = prompt
                 resp = self._chat.send_message(send_prompt)
                 text = (resp.text or "").strip()
@@ -763,18 +718,15 @@ class AgentRouter:
                     f"Model {model_name} failed; trying next fallback",
                     exc,
                 )
-                # Cool down overloaded/timeout models briefly (60s)
                 if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED")):
                     self._model_cooldowns[model_name] = time.time() + 60.0
                 self._chat = None
                 continue
 
-        # Reset cooldowns if every model failed so next request retries cleanly
         self._model_cooldowns.clear()
         raise RuntimeError("All Gemini models failed: " + " | ".join(errors))
 
     def lookup_india_ott_platform(self, title: str) -> Optional[str]:
-        """Uses Gemini Google Search grounding (JustWatch-style) to find where a movie/show streams in India."""
         if not self.client or not title.strip():
             return None
         prompt = (
@@ -815,7 +767,6 @@ class AgentRouter:
         speak_reply: bool = True,
         dry_run: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Deterministic fast-path for explicit platform overrides AND clear video/music commands."""
         parsed = parse_media_request(text)
         if not should_auto_dispatch_media(parsed):
             return None
@@ -884,12 +835,10 @@ class AgentRouter:
         speak_reply: bool = True,
         dry_run_media: bool = False,
     ) -> Dict[str, Any]:
-        """Processes a user text or voice command end-to-end and returns structured Jarvis payload."""
         text = user_text.strip()
         if not text:
             return {"ok": False, "error": "Empty message."}
 
-        # Check exit command immediately
         if is_exit_command(text):
             return {
                 "ok": True,
@@ -907,7 +856,6 @@ class AgentRouter:
             self._current_turn_tools = []
             event_bus.set_state("thinking", "Analyzing command...")
 
-            # 1. Active multi-turn interactive skill bypass (Trivia, Math, Coin, Riddle)
             if skill_router.is_session_active():
                 resp_text, _ = skill_router.process_turn(text)
                 actions = [{"name": "interactive_skills", "status": "ok", "summary": "Active game turn"}]
@@ -936,7 +884,50 @@ class AgentRouter:
                     "message": msg,
                 }
 
-            # 1b. Fast deterministic cross-platform auto-router (explicit platform OR clear video/music command)
+            lang_switch = detect_language_switch(text)
+            if lang_switch is not None:
+                lang_key, use_alt = lang_switch
+                lang_state = self.set_language(lang_key, use_alt_voice=use_alt)
+                confirmations = {
+                    "english": f"Switched back to English and Hinglish using {lang_state['voice']}.",
+                    "english_us": f"Switched to US English with {lang_state['voice']}.",
+                    "hindi": f"Hindi voice active ho gaya hai, Boss ({lang_state['voice']}).",
+                    "spanish": f"Listo, Boss. Ahora hablo en español con {lang_state['voice']}.",
+                    "german": f"Verstanden, Boss. Ich spreche jetzt Deutsch mit {lang_state['voice']}.",
+                    "japanese": f"了解です、Boss。これからは日本語で話します。",
+                    "italian": f"Perfetto, Boss. Ora parlo in italiano con {lang_state['voice']}.",
+                    "french": f"Parfait, Boss. Je parle maintenant en français avec {lang_state['voice']}.",
+                }
+                reply_txt = confirmations.get(lang_key, f"Switched language to {lang_state['label']}.")
+                action = [{"name": "switch_language", "status": "ok", "summary": f"{lang_state['label']} ({lang_state['voice']})"}]
+                event_bus.emit_tool("switch_language", "ok", f"{lang_state['label']} ({lang_state['voice']})")
+                self._history_turns.append((text, reply_txt))
+                msg = event_bus.emit_message(
+                    "assistant",
+                    reply_txt,
+                    spoken_text=reply_txt,
+                    tools=action,
+                    suggestions=["Tell me about GTA 5", "Switch back to English"],
+                    model="language_router",
+                    source=source,
+                )
+                if speak_reply and self.speak_fn:
+                    self.speak_fn(reply_txt, interrupt=True)
+                else:
+                    event_bus.set_state("idle", f"Language: {lang_state['label']}")
+                return {
+                    "ok": True,
+                    "exit": False,
+                    "spoken_summary": reply_txt,
+                    "full_markdown": reply_txt,
+                    "reply": reply_txt,
+                    "language": lang_state,
+                    "suggestions": ["Tell me about GTA 5", "Switch back to English"],
+                    "actions": action,
+                    "tools": action,
+                    "message": msg,
+                }
+
             fast_media = self.try_fast_media_dispatch(
                 text,
                 source=source,
@@ -946,20 +937,20 @@ class AgentRouter:
             if fast_media is not None:
                 return fast_media
 
-            # 2. Gemini tool-calling brain
             try:
                 raw_reply, used_model = self._call_gemini_with_fallback(text)
                 clean_reply, spoken_override, suggestions = extract_structured_tail(raw_reply)
-                clean_reply = transliterate_devanagari_to_roman(clean_reply)
-                if spoken_override:
-                    spoken_override = transliterate_devanagari_to_roman(spoken_override)
+                allow_native = bool(LANGUAGE_PROFILES.get(self.active_language, {}).get("native_script"))
+                if not allow_native:
+                    clean_reply = transliterate_devanagari_to_roman(clean_reply)
+                    if spoken_override:
+                        spoken_override = transliterate_devanagari_to_roman(spoken_override)
                 if not suggestions:
                     suggestions = default_suggestions_for(text, clean_reply)
                 spoken = spoken_override or build_spoken_summary(clean_reply)
                 spoken = re.sub(r"\bN\.?\s*O\.?\s*V\.?\s*A\.?(?=\s|$|[,.!?;:])", "Nova", spoken, flags=re.IGNORECASE)
                 tools_used = list(self._current_turn_tools)
 
-                # Auto-push any fenced code blocks to Code Drawer (if not already saved by create_file)
                 created_files = any(t["name"] in ("create_file", "patch_file", "read_workspace_file") for t in tools_used)
                 if not created_files:
                     for block in extract_code_blocks(clean_reply):
@@ -1035,6 +1026,7 @@ class AgentRouter:
         return {
             "api_key_configured": bool(self.api_key),
             "active_model": self._active_model,
+            "active_language": self.active_language,
             "model_chain": MODEL_CHAIN,
             "workspace_root": str(BASE_DIR),
             "sandbox_dir": str(SANDBOX_DIR),
@@ -1042,7 +1034,6 @@ class AgentRouter:
         }
 
     def smoke_test(self) -> Dict[str, Any]:
-        """Fast smoke test verifying Gemini brain + tool-calling wiring."""
         t0 = time.time()
         try:
             reply, used_model = self._call_gemini_with_fallback(
@@ -1058,16 +1049,13 @@ class AgentRouter:
         except Exception as exc:
             return {"ok": False, "error": str(exc), "elapsed_s": round(time.time() - t0, 2)}
 
-
 def _run_cli_tests(live_launch: bool = False) -> int:
-    """Smoke tests universal intent auto-routing, Hinglish strategy, and structured suggestions."""
     os.chdir(BASE_DIR)
     router = AgentRouter(speak_fn=None)
     failures = 0
 
     print("=== N.O.V.A. Agent Router Smoke Tests ===")
 
-    # 1. Auto-route video without platform -> YouTube
     q1 = "play video GTA 5 Lester assassination stocks guide"
     r1 = router.process_message(q1, speak_reply=False, dry_run_media=not live_launch)
     plat1 = (r1.get("media") or {}).get("platform")
@@ -1077,7 +1065,6 @@ def _run_cli_tests(live_launch: bool = False) -> int:
     if not ok1:
         failures += 1
 
-    # 2. Explicit platform override -> Prime Video
     q2 = "play Interstellar on prime"
     r2 = router.process_message(q2, speak_reply=False, dry_run_media=not live_launch)
     plat2 = (r2.get("media") or {}).get("platform")
@@ -1087,7 +1074,6 @@ def _run_cli_tests(live_launch: bool = False) -> int:
     if not ok2:
         failures += 1
 
-    # 3. Hinglish GTA 5 Lester assassination stock strategy -> Jarvis Brain
     q3 = "kis mission ke baad mujhe kaise stock mein invest karna chahiye GTA 5 mein"
     r3 = router.process_message(q3, speak_reply=False, dry_run_media=True)
     ok3 = (
@@ -1104,7 +1090,6 @@ def _run_cli_tests(live_launch: bool = False) -> int:
     if not ok3:
         failures += 1
 
-    # 4. General GTA 5 overview -> Jarvis Brain + clickable suggestions
     q4 = "tell me about GTA 5"
     r4 = router.process_message(q4, speak_reply=False, dry_run_media=True)
     ok4 = (
@@ -1123,7 +1108,6 @@ def _run_cli_tests(live_launch: bool = False) -> int:
 
     print(f"\nResult: {'ALL PASSED' if failures == 0 else f'{failures} FAILED'}")
     return 0 if failures == 0 else 1
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="N.O.V.A. Jarvis Agent Router")

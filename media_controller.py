@@ -1,4 +1,3 @@
-"""Spotify (Web API + URI/media-key fallback) & YouTube (Data API / yt-dlp / scrape) controller."""
 from __future__ import annotations
 
 import ctypes
@@ -17,27 +16,25 @@ from typing import Any, Dict, List, Optional
 from nova_events import event_bus
 
 try:
-    import spotipy  # type: ignore
-    from spotipy.oauth2 import SpotifyOAuth  # type: ignore
+    import spotipy
+    from spotipy.oauth2 import SpotifyOAuth
 except Exception:
-    spotipy = None  # type: ignore
-    SpotifyOAuth = None  # type: ignore
+    spotipy = None
+    SpotifyOAuth = None
 
 try:
-    import yt_dlp  # type: ignore
+    import yt_dlp
 except Exception:
-    yt_dlp = None  # type: ignore
+    yt_dlp = None
 
 BASE_DIR = Path(__file__).resolve().parent
 SPOTIFY_CACHE_PATH = str(BASE_DIR / ".spotipy_cache")
 SPOTIFY_SCOPES = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
 
-# Windows Virtual-Key codes for media control
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_STOP = 0xB2
 VK_MEDIA_PLAY_PAUSE = 0xB3
-
 
 def _tap_vk(vk_code: int) -> bool:
     if sys.platform != "win32":
@@ -51,18 +48,13 @@ def _tap_vk(vk_code: int) -> bool:
         event_bus.log("WARNING", "media_controller", f"Media key tap failed (0x{vk_code:X})", exc)
         return False
 
-
 class MediaController:
-    """Unified Spotify & YouTube playback controller with graceful zero-key fallbacks."""
 
     def __init__(self) -> None:
         self._spotify_client: Any = None
         self._spotify_mode: str = "fallback"
         self._init_spotify()
 
-    # ------------------------------------------------------------------
-    # Spotify
-    # ------------------------------------------------------------------
     def _spotify_creds_present(self) -> bool:
         return bool(
             os.getenv("SPOTIPY_CLIENT_ID", "").strip()
@@ -144,7 +136,7 @@ class MediaController:
     def _launch_spotify_uri(self, uri: str) -> bool:
         try:
             if sys.platform == "win32":
-                os.startfile(uri)  # type: ignore[attr-defined]
+                os.startfile(uri)
             else:
                 webbrowser.open(uri)
             return True
@@ -153,14 +145,11 @@ class MediaController:
             return False
 
     def spotify_control(self, action: str, query: str = "", volume_percent: Optional[int] = None) -> Dict[str, Any]:
-        """Controls Spotify: play, search, pause, resume, next, previous, volume, status."""
         act = action.lower().strip()
 
-        # Re-check if cached token became available
         if self._spotify_client is None and self._spotify_mode == "api_needs_auth":
             self._init_spotify()
 
-        # --- Try Spotify Web API path first ---
         if self._spotify_client is not None:
             try:
                 device_id = self._active_spotify_device_id()
@@ -235,7 +224,6 @@ class MediaController:
                             "uri": uri,
                             "message": f"Playing {name} by {artists} on Spotify.",
                         }
-                    # No active Connect device -> open direct track URI in desktop app
                     self._launch_spotify_uri(uri)
                     return {
                         "ok": True,
@@ -253,7 +241,6 @@ class MediaController:
                     exc,
                 )
 
-        # --- Automatic Fallback: spotify: URI / Windows Media Keys ---
         if act in ("pause", "resume") or (act == "play" and not query.strip()):
             ok = _tap_vk(VK_MEDIA_PLAY_PAUSE)
             return {
@@ -305,9 +292,6 @@ class MediaController:
 
         return {"ok": False, "mode": "fallback", "message": f"Unsupported Spotify action: {action}"}
 
-    # ------------------------------------------------------------------
-    # YouTube
-    # ------------------------------------------------------------------
     def _youtube_search_api(self, query: str, max_results: int = 3) -> List[Dict[str, Any]]:
         api_key = os.getenv("YOUTUBE_API_KEY", "").strip()
         if not api_key:
@@ -401,7 +385,6 @@ class MediaController:
         ]
 
     def search_youtube(self, query: str, max_results: int = 3) -> List[Dict[str, Any]]:
-        """Searches YouTube via Data API -> yt-dlp -> HTML scrape fallback."""
         q = query.strip()
         if not q:
             return []
@@ -420,7 +403,6 @@ class MediaController:
         return []
 
     def play_youtube(self, query: str, open_video: bool = True, use_mpv: bool = False) -> Dict[str, Any]:
-        """Searches YouTube and optionally plays/opens the top matching video."""
         results = self.search_youtube(query, max_results=3)
         if not results:
             fallback_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query.strip())}"
@@ -452,6 +434,5 @@ class MediaController:
             "launched_via": launched_via,
             "message": f"Playing '{top['title']}' on YouTube ({top['source']} -> {launched_via}).",
         }
-
 
 media_controller = MediaController()

@@ -1,4 +1,3 @@
-"""N.O.V.A. Local FastAPI + WebSocket Backend, Desktop HUD Launcher & CLI Smoke Tests."""
 from __future__ import annotations
 
 import argparse
@@ -23,7 +22,6 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-# Pin working directory so preserved SQLite/JSON modules always resolve inside NOVA
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
 load_dotenv(BASE_DIR / ".env")
@@ -40,46 +38,32 @@ from wake_listener import WakeListener
 
 UI_DIR = BASE_DIR / "ui"
 
-
-# ------------------------------------------------------------------
-# Request schemas
-# ------------------------------------------------------------------
 class ChatRequest(BaseModel):
     text: str
     speak: bool = True
 
-
 class WakeModeRequest(BaseModel):
     enabled: bool
 
-
 class MicSelectRequest(BaseModel):
     device_index: Optional[int] = None
-
 
 class SaveCodeRequest(BaseModel):
     path: str
     content: str
 
-
 class ConfirmRequest(BaseModel):
     confirm_id: str
     approved: bool
 
-
 class SmartHomeRequest(BaseModel):
     command: str
 
-
-# ------------------------------------------------------------------
-# Runtime Coordinator
-# ------------------------------------------------------------------
 class NovaRuntime:
-    """Owns background subsystems, WebSocket fan-out, and graceful teardown."""
 
     def __init__(self) -> None:
         self.audio = AudioEngine()
-        self.agent = AgentRouter(speak_fn=self.audio.speak)
+        self.agent = AgentRouter(speak_fn=self.audio.speak, audio_engine=self.audio)
         self.wake = WakeListener(
             audio_engine=self.audio,
             on_command=self._on_voice_command,
@@ -96,10 +80,8 @@ class NovaRuntime:
         self._last_weather_fetch: float = 0.0
         self._started = False
 
-        # Default wake-word listening ON so HUD starts listening immediately without manual toggling
         self._default_wake: bool = True
 
-        # Hook existing timer/reminder daemon to our isolated TTS worker
         reminder_engine.set_speech_callback(lambda msg: self.audio.speak(msg, save=False))
         event_bus.subscribe(self._on_bus_event)
 
@@ -146,7 +128,6 @@ class NovaRuntime:
             self._ws_clients.discard(ws)
 
     def _on_voice_command(self, text: str, source: str) -> None:
-        """Called by wake listener thread when a Hinglish/English voice command arrives."""
         self.wake.touch_session(reason=source)
 
         def _worker() -> None:
@@ -157,7 +138,6 @@ class NovaRuntime:
         threading.Thread(target=_worker, daemon=True, name="NOVA_VoiceTurn").start()
 
     def handle_chat_async(self, text: str, speak: bool = True) -> Dict[str, Any]:
-        """Handles a chat message from REST/WS; runs synchronously in worker thread."""
         self.wake.touch_session(reason="chat")
         result = self.agent.process_message(text, source="chat", speak_reply=speak)
         if result.get("exit"):
@@ -179,6 +159,7 @@ class NovaRuntime:
             "state_detail": event_bus.state_detail,
             "wake_enabled": self.wake.wake_enabled,
             "session": self.wake.get_session_state(),
+            "language": self.audio.get_language_state(),
             "mic_index": self.audio.selected_mic_index,
             "tts_voice": self.audio.voice,
             "weather": self._cached_weather,
@@ -192,7 +173,6 @@ class NovaRuntime:
         }
 
     def _refresh_weather(self) -> None:
-        """Resolves city cleanly via NOVA_CITY or ipapi.co before querying weather (avoids garbled wttr.in node names like 'Cooria')."""
         try:
             city = os.getenv("NOVA_CITY", "").strip()
             if not city:
@@ -218,7 +198,6 @@ class NovaRuntime:
             self._cached_weather = "Weather offline"
 
     def _telemetry_loop(self) -> None:
-        # Initial weather fetch
         self._refresh_weather()
         while not self._telemetry_stop.is_set():
             try:
@@ -247,7 +226,6 @@ class NovaRuntime:
         return {"ok": False, "error": f"Unknown confirmation action: {action}"}
 
     def shutdown(self) -> None:
-        """Idempotent graceful teardown of all threads, audio handles, and server."""
         if self._shutdown_once.is_set():
             return
         self._shutdown_once.set()
@@ -276,7 +254,6 @@ class NovaRuntime:
             self._uvicorn_server.should_exit = True
 
     def request_shutdown(self) -> None:
-        """Triggers farewell speech briefly, then cleanly tears down window + server."""
         def _teardown() -> None:
             try:
                 if not self._shutdown_once.is_set():
@@ -293,9 +270,7 @@ class NovaRuntime:
 
         threading.Thread(target=_teardown, daemon=True, name="NOVA_Shutdown").start()
 
-
 runtime: Optional[NovaRuntime] = None
-
 
 def get_runtime() -> NovaRuntime:
     global runtime
@@ -303,10 +278,6 @@ def get_runtime() -> NovaRuntime:
         runtime = NovaRuntime()
     return runtime
 
-
-# ------------------------------------------------------------------
-# FastAPI App
-# ------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     rt = get_runtime()
@@ -315,12 +286,10 @@ async def lifespan(app: FastAPI):
     yield
     rt.shutdown()
 
-
 app = FastAPI(title="Nova Local HUD Backend", version="2.0.0", lifespan=lifespan)
 
 if UI_DIR.exists():
     app.mount("/ui", StaticFiles(directory=str(UI_DIR)), name="ui")
-
 
 @app.get("/")
 async def index():
@@ -329,11 +298,9 @@ async def index():
         raise HTTPException(status_code=404, detail="ui/index.html missing")
     return FileResponse(str(index_file))
 
-
 @app.get("/api/status")
 async def api_status():
     return get_runtime().build_status_snapshot()
-
 
 @app.get("/api/snapshot")
 async def api_snapshot():
@@ -343,42 +310,35 @@ async def api_snapshot():
     snap["microphones"] = rt.audio.list_microphones()
     return snap
 
-
 @app.post("/api/chat")
 async def api_chat(req: ChatRequest):
     rt = get_runtime()
     result = await asyncio.to_thread(rt.handle_chat_async, req.text, req.speak)
     return JSONResponse(result)
 
-
 @app.post("/api/talk")
 async def api_talk():
     get_runtime().wake.trigger_push_to_talk()
     return {"ok": True, "message": "Push-to-talk triggered."}
-
 
 @app.post("/api/stop-speaking")
 async def api_stop_speaking():
     get_runtime().audio.stop_speaking()
     return {"ok": True, "message": "Speech stopped."}
 
-
 @app.post("/api/wake-mode")
 async def api_wake_mode(req: WakeModeRequest):
     enabled = get_runtime().wake.set_wake_enabled(req.enabled)
     return {"ok": True, "wake_enabled": enabled}
-
 
 @app.get("/api/mics")
 async def api_mics():
     rt = get_runtime()
     return {"ok": True, "selected": rt.audio.selected_mic_index, "microphones": rt.audio.list_microphones()}
 
-
 @app.post("/api/mics/select")
 async def api_mics_select(req: MicSelectRequest):
     return get_runtime().audio.set_microphone(req.device_index)
-
 
 @app.get("/api/briefing")
 async def api_briefing():
@@ -390,45 +350,37 @@ async def api_briefing():
     )
     return res
 
-
 @app.get("/api/smart-home")
 async def api_smart_home_get():
     return {"ok": True, "summary": smart_home_controller.get_summary(), "devices": smart_home_controller.devices}
-
 
 @app.post("/api/smart-home")
 async def api_smart_home_cmd(req: SmartHomeRequest):
     handled, resp = smart_home_controller.handle_command(req.command)
     return {"ok": handled, "message": resp, "devices": smart_home_controller.devices}
 
-
 @app.get("/api/alerts")
 async def api_alerts():
     return {"ok": True, "summary": reminder_engine.list_active()}
 
-
 @app.get("/api/memories")
 async def api_memories(q: str = "", limit: int = 15):
     return {"ok": True, "memories": search_memories_db(q, limit=limit)}
-
 
 @app.post("/api/code/save")
 async def api_code_save(req: SaveCodeRequest):
     res = save_code_to_workspace(req.path, req.content)
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
-
 @app.post("/api/confirm")
 async def api_confirm(req: ConfirmRequest):
     res = get_runtime().execute_confirmation(req.confirm_id, req.approved)
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
-
 @app.post("/api/shutdown")
 async def api_shutdown():
     get_runtime().request_shutdown()
     return {"ok": True, "message": "Graceful shutdown initiated."}
-
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
@@ -436,7 +388,6 @@ async def websocket_endpoint(ws: WebSocket):
     rt = get_runtime()
     rt._ws_clients.add(ws)
     try:
-        # Send immediate hydration snapshot
         snap = event_bus.get_snapshot()
         snap["type"] = "snapshot"
         snap["status"] = rt.build_status_snapshot()
@@ -479,10 +430,6 @@ async def websocket_endpoint(ws: WebSocket):
     finally:
         rt._ws_clients.discard(ws)
 
-
-# ------------------------------------------------------------------
-# Port selection & Desktop Launcher
-# ------------------------------------------------------------------
 def _find_free_port(preferred: int = 8765) -> int:
     for port in (preferred, *range(8766, 8790)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -492,7 +439,6 @@ def _find_free_port(preferred: int = 8765) -> int:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
 
-
 def _wait_for_server(host: str, port: int, timeout: float = 10.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -501,7 +447,6 @@ def _wait_for_server(host: str, port: int, timeout: float = 10.0) -> bool:
                 return True
         time.sleep(0.1)
     return False
-
 
 def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = False, enable_wake: bool = True) -> None:
     chosen_port = port or _find_free_port(8765)
@@ -528,7 +473,7 @@ def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = Fals
     use_browser = browser_only
     if not use_browser:
         try:
-            import webview  # type: ignore
+            import webview
 
             window = webview.create_window(
                 title="N.O.V.A. — Tactical Desktop AI",
@@ -563,10 +508,6 @@ def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = Fals
             rt.shutdown()
             server_thread.join(timeout=3.0)
 
-
-# ------------------------------------------------------------------
-# CLI Smoke Tests
-# ------------------------------------------------------------------
 def run_smoke_tests(test_tts: bool, test_mic: bool, test_brain: bool) -> int:
     failed = False
     audio = AudioEngine()
@@ -607,7 +548,6 @@ def run_smoke_tests(test_tts: bool, test_mic: bool, test_brain: bool) -> int:
 
     return 1 if failed else 0
 
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="N.O.V.A. v2 Desktop HUD & Backend")
     parser.add_argument("--host", default="127.0.0.1")
@@ -630,7 +570,6 @@ def main() -> None:
         browser_only=args.browser,
         enable_wake=(not args.no_wake),
     )
-
 
 if __name__ == "__main__":
     main()

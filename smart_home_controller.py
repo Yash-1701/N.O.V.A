@@ -1,9 +1,3 @@
-# ==========================================
-# N.O.V.A. - Smart Home Device Controller & IoT Emulator
-# Manages virtual IoT states (Lights, Plugs, Thermostats, Locks)
-# with persistent JSON state storage and tactical voice intent parsing
-# Fully compatible with Python 3.14.7 runtime
-# ==========================================
 import os
 import json
 import re
@@ -13,7 +7,6 @@ from typing import Tuple, Dict, Any, Optional
 DEVICES_FILE = "smart_home_devices.json"
 
 DEFAULT_DEVICES = {
-    # --- LIGHTING ---
     "living_room_lights": {
         "id": "living_room_lights",
         "name": "Living Room Lights",
@@ -55,7 +48,6 @@ DEFAULT_DEVICES = {
         "color": "cool white"
     },
 
-    # --- SMART PLUGS & APPLIANCES ---
     "coffee_maker": {
         "id": "coffee_maker",
         "name": "Coffee Maker",
@@ -87,7 +79,6 @@ DEFAULT_DEVICES = {
         "active_wattage": 65
     },
 
-    # --- THERMOSTATS & CLIMATE ---
     "thermostat": {
         "id": "thermostat",
         "name": "Main Thermostat",
@@ -111,7 +102,6 @@ DEFAULT_DEVICES = {
         "mode": "cool"
     },
 
-    # --- LOCKS & PERIMETER ---
     "front_door": {
         "id": "front_door",
         "name": "Front Door Lock",
@@ -148,7 +138,6 @@ class SmartHomeController:
         self.load_devices()
 
     def load_devices(self):
-        """Loads IoT device states from disk or initializes defaults."""
         if os.path.exists(self.filepath):
             try:
                 with open(self.filepath, "r", encoding="utf-8") as f:
@@ -160,7 +149,6 @@ class SmartHomeController:
         self.save_devices()
 
     def save_devices(self):
-        """Persists current state to JSON."""
         try:
             with open(self.filepath, "w", encoding="utf-8") as f:
                 json.dump(self.devices, f, indent=4)
@@ -168,36 +156,28 @@ class SmartHomeController:
             print(f"[SmartHome] Error saving devices: {e}")
 
     def _match_device(self, query: str) -> Optional[Dict[str, Any]]:
-        """Matches a device by name or alias from the user's speech."""
         query_clean = query.lower()
-        # Direct exact or alias match
         for dev in self.devices.values():
             if dev["name"].lower() in query_clean:
                 return dev
             for alias in dev.get("aliases", []):
                 if alias in query_clean:
                     return dev
-                    
-        # Token overlap matching
+
         for dev in self.devices.values():
             dev_tokens = set(dev["name"].lower().split())
             query_tokens = set(re.findall(r'\b\w+\b', query_clean))
             if dev_tokens.issubset(query_tokens):
                 return dev
-                
+
         return None
 
     def _match_all_devices_of_type(self, dev_type: str) -> list:
         return [d for d in self.devices.values() if d.get("type") == dev_type]
 
     def handle_command(self, query: str) -> Tuple[bool, str]:
-        """
-        Parses smart home voice requests and executes corresponding IoT state changes.
-        Returns: (handled: bool, response_speech: str)
-        """
         q = query.lower().strip()
-        
-        # 1. Global / Blanket commands: "Turn on/off all lights", "Lock all doors"
+
         if re.search(r'\b(turn on|switch on|power on)\b.*\b(all lights|every light|all the lights)\b', q):
             lights = self._match_all_devices_of_type("light")
             for l in lights:
@@ -219,7 +199,6 @@ class SmartHomeController:
             self.save_devices()
             return True, f"All {len(locks)} perimeter locks secured, Boss."
 
-        # 2. General Smart Home Status / List Devices
         if any(phrase in q for phrase in [
             "smart home status", "device status", "home status", "iot status",
             "list smart devices", "list devices", "check my devices", "check smart home"
@@ -227,8 +206,6 @@ class SmartHomeController:
             summary = self.get_summary()
             return True, f"Smart home telemetry: {summary}"
 
-        # 3. Thermostat queries & controls
-        # "Set thermostat to 22 degrees", "Set temperature to 20"
         temp_match = re.search(r'\b(?:set|adjust|change)\b.*?\b(?:thermostat|temperature|temp|ac)\b.*?\b(?:to\s+)?(\d{1,2})\b', q) or \
                      re.search(r'\b(?:set|make)\b.*?\b(?:the\s+)?(?:thermostat|ac)\b.*?\b(\d{1,2})\b', q)
         if temp_match:
@@ -246,8 +223,6 @@ class SmartHomeController:
             current = t.get("current_temperature", 24)
             return True, f"Main thermostat is reading {current} degrees Celsius, holding target at {target} degrees, Boss."
 
-        # 4. Brightness / Dimming
-        # "Set living room lights to 50 percent", "Dim living room lights to 30"
         bright_match = re.search(r'\b(?:set|adjust|dim|brighten)\b.*?\b(?:brightness|light|lights)\b.*?\b(?:to\s+)?(\d{1,3})\b', q) or \
                        re.search(r'\b(?:dim|brighten)\b.*?\bto\s+(\d{1,3})\b', q)
         if bright_match:
@@ -260,8 +235,6 @@ class SmartHomeController:
             self.save_devices()
             return True, f"{dev['name']} brightness adjusted to {level} percent, Boss."
 
-        # 5. Lock / Unlock
-        # "Lock the front door", "Unlock the garage door"
         if re.search(r'\b(lock|secure)\b', q) and not re.search(r'\b(unlock)\b', q):
             dev = self._match_device(q)
             if dev and dev.get("type") == "lock":
@@ -276,8 +249,6 @@ class SmartHomeController:
                 self.save_devices()
                 return True, f"Warning: {dev['name']} has been unlocked per your authorization, Boss."
 
-        # 6. Turn On / Turn Off (Lights & Plugs)
-        # "Turn on the living room lights", "Switch on the coffee maker"
         is_turn_on = bool(re.search(r'\b(turn on|switch on|power on|activate|start)\b', q))
         is_turn_off = bool(re.search(r'\b(turn off|switch off|power off|deactivate|shut off)\b', q))
 
@@ -292,7 +263,6 @@ class SmartHomeController:
                 verb = "powered on" if is_turn_on else "switched off"
                 return True, f"{dev['name']} {verb}, Boss."
 
-        # 7. Device query / specific check: "Is the front door locked?", "Is living room light on?"
         if any(phrase in q for phrase in ["is the", "is my", "status of", "check the"]):
             dev = self._match_device(q)
             if dev:
@@ -309,7 +279,6 @@ class SmartHomeController:
         return False, ""
 
     def get_summary(self) -> str:
-        """Returns a concise tactical summary of all IoT nodes."""
         total = len(self.devices)
         lights_on = sum(1 for d in self.devices.values() if d.get("type") == "light" and d.get("power") == "on")
         plugs_on = sum(1 for d in self.devices.values() if d.get("type") == "plug" and d.get("power") == "on")
@@ -320,5 +289,4 @@ class SmartHomeController:
         sec_status = "Perimeter fully locked" if unlocked == 0 else f"ALERT: {unlocked} doors unlocked"
         return f"{total} nodes active. {lights_on} lights on, {plugs_on} plugs drawing power. Thermostat calibrated at {temp}°C. {sec_status}, Boss."
 
-# Singleton controller instance for easy import
 smart_home_controller = SmartHomeController()

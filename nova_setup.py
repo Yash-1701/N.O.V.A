@@ -4,7 +4,7 @@ import time
 
 def install_nova_dependencies():
     print("Initiating N.O.V.A. Core Dependency Installer...\n")
-    
+
     dependencies = [
         "pyttsx3",
         "SpeechRecognition",
@@ -33,7 +33,7 @@ def install_nova_dependencies():
         except subprocess.CalledProcessError:
             print(f"    [-] FAILED to install {package}.\n")
             failed_packages.append(package)
-            
+
     print("==================================================")
     if not failed_packages:
         print("All N.O.V.A. core modules have been successfully installed, Boss.")

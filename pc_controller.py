@@ -1,4 +1,3 @@
-"""Allowlisted Windows PC control with confirmation gate for destructive/power actions."""
 from __future__ import annotations
 
 import ctypes
@@ -19,36 +18,35 @@ import pyperclip
 from nova_events import event_bus
 
 try:
-    import pyautogui  # type: ignore
+    import pyautogui
 except Exception:
-    pyautogui = None  # type: ignore
+    pyautogui = None
 
 try:
-    import pygetwindow as gw  # type: ignore
+    import pygetwindow as gw
 except Exception:
-    gw = None  # type: ignore
+    gw = None
 
 try:
-    import screen_brightness_control as sbc  # type: ignore
+    import screen_brightness_control as sbc
 except Exception:
-    sbc = None  # type: ignore
+    sbc = None
 
 try:
-    from AppOpener import close as app_close, open as app_open  # type: ignore
+    from AppOpener import close as app_close, open as app_open
 except Exception:
-    app_open = None  # type: ignore
-    app_close = None  # type: ignore
+    app_open = None
+    app_close = None
 
 try:
-    from send2trash import send2trash  # type: ignore
+    from send2trash import send2trash
 except Exception:
-    send2trash = None  # type: ignore
+    send2trash = None
 
 BASE_DIR = Path(__file__).resolve().parent
 CAPTURES_DIR = BASE_DIR / "captures"
 CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
 
-# Allowlisted direct Windows commands (no arbitrary shell execution!)
 ALLOWLISTED_APPS: Dict[str, List[str]] = {
     "notepad": ["notepad.exe"],
     "calculator": ["calc.exe"],
@@ -83,9 +81,7 @@ MEDIA_KEY_MAP = {
     "vol_up": 0xAF,
 }
 
-
 class PCController:
-    """Safe, allowlisted desktop controller for Windows."""
 
     def _tap_vk(self, vk_code: int, times: int = 1) -> None:
         if sys.platform != "win32":
@@ -98,8 +94,8 @@ class PCController:
     def _get_pycaw_endpoint(self) -> Any:
         if sys.platform != "win32":
             return None
-        import comtypes  # type: ignore
-        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume  # type: ignore
+        import comtypes
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 
         comtypes.CoInitialize()
         devices = AudioUtilities.GetSpeakers()
@@ -108,9 +104,6 @@ class PCController:
         interface = devices.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None)
         return ctypes.cast(interface, ctypes.POINTER(IAudioEndpointVolume))
 
-    # ------------------------------------------------------------------
-    # Volume & Brightness & Media Keys
-    # ------------------------------------------------------------------
     def get_volume(self) -> Dict[str, Any]:
         try:
             endpoint = self._get_pycaw_endpoint()
@@ -129,7 +122,6 @@ class PCController:
         action: str = "set",
         step: int = 10,
     ) -> Dict[str, Any]:
-        """Controls system master volume via pycaw with keybd_event fallback."""
         act = action.lower().strip()
         try:
             endpoint = self._get_pycaw_endpoint()
@@ -168,7 +160,6 @@ class PCController:
         except Exception as exc:
             event_bus.log("WARNING", "pc_controller", "pycaw volume control failed; using keybd_event fallback", exc)
 
-        # Fallback via Windows virtual keys
         if act in ("mute", "unmute", "toggle_mute"):
             self._tap_vk(MEDIA_KEY_MAP["mute"])
             return {"ok": True, "message": "Toggled audio mute."}
@@ -216,15 +207,11 @@ class PCController:
         self._tap_vk(vk)
         return {"ok": True, "message": f"Pressed media key '{k}'."}
 
-    # ------------------------------------------------------------------
-    # Apps & Windows
-    # ------------------------------------------------------------------
     def open_app(self, app_name: str) -> Dict[str, Any]:
         key = app_name.lower().strip()
         if not key:
             return {"ok": False, "error": "App name cannot be empty."}
 
-        # 1. Curated safe allowlist
         if key in ALLOWLISTED_APPS:
             try:
                 cmd = ALLOWLISTED_APPS[key]
@@ -234,7 +221,6 @@ class PCController:
             except Exception as exc:
                 event_bus.log("WARNING", "pc_controller", f"Allowlist open failed for '{key}'", exc)
 
-        # 2. AppOpener fuzzy match
         if app_open is not None:
             buf = io.StringIO()
             try:
@@ -306,9 +292,6 @@ class PCController:
         webbrowser.open(clean)
         return {"ok": True, "url": clean, "message": f"Opened {clean}."}
 
-    # ------------------------------------------------------------------
-    # Screenshot, Clipboard & Telemetry
-    # ------------------------------------------------------------------
     def take_screenshot(self, label: str = "nova") -> Dict[str, Any]:
         if pyautogui is None:
             return {"ok": False, "error": "PyAutoGUI is unavailable."}
@@ -365,11 +348,7 @@ class PCController:
             event_bus.log("ERROR", "pc_controller", "Failed reading system stats", exc)
             return {"ok": False, "error": str(exc)}
 
-    # ------------------------------------------------------------------
-    # Destructive / Power Actions (CONFIRMATION-GATED)
-    # ------------------------------------------------------------------
     def request_power_action(self, action: str, confirmed: bool = False) -> Dict[str, Any]:
-        """Handles lock/sleep/restart/shutdown. Destructive actions require UI confirmation."""
         act = action.lower().strip()
         if act == "lock":
             if sys.platform == "win32":
@@ -406,7 +385,6 @@ class PCController:
                 "message": f"Confirmation requested in the HUD before executing '{act}', Boss.",
             }
 
-        # Execute only after explicit confirmation
         if sys.platform != "win32":
             return {"ok": False, "error": "Power actions are only supported on Windows."}
         try:
@@ -425,7 +403,6 @@ class PCController:
         return {"ok": False, "error": "Unhandled power action."}
 
     def recycle_file_with_confirm(self, target_path: Path, confirmed: bool = False) -> Dict[str, Any]:
-        """Moves a file to the Recycle Bin only after explicit confirmation."""
         if not target_path.exists():
             return {"ok": False, "error": f"Path does not exist: {target_path}"}
         if not confirmed:
@@ -446,6 +423,5 @@ class PCController:
             return {"ok": False, "error": "send2trash package unavailable."}
         send2trash(str(target_path))
         return {"ok": True, "message": f"Moved '{target_path.name}' to the Recycle Bin."}
-
 
 pc_controller = PCController()

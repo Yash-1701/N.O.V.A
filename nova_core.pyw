@@ -1,4 +1,3 @@
-"""N.O.V.A. v2 Entrypoint — launches ARKA Desktop HUD by default, or CLI mode with --cli."""
 from __future__ import annotations
 
 import argparse
@@ -19,11 +18,9 @@ from nova_server import launch_hud, run_smoke_tests
 from timer_reminder_engine import reminder_engine
 from wake_listener import WakeListener
 
-
 def run_cli_mode(enable_wake: bool = True) -> None:
-    """Headless console voice/chat mode backed by the isolated v2 engines."""
     audio = AudioEngine()
-    agent = AgentRouter(speak_fn=audio.speak)
+    agent = AgentRouter(speak_fn=audio.speak, audio_engine=audio)
     stop_event = threading.Event()
 
     def _shutdown() -> None:
@@ -88,7 +85,6 @@ def run_cli_mode(enable_wake: bool = True) -> None:
         audio.shutdown()
         event_bus.log("INFO", "nova_core", "CLI exited cleanly.")
 
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="N.O.V.A. v2 Desktop AI")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI voice/chat mode instead of HUD")
@@ -108,7 +104,6 @@ def main() -> None:
         run_cli_mode(enable_wake=(not args.no_wake))
     else:
         launch_hud(port=args.port, browser_only=args.browser, enable_wake=(not args.no_wake))
-
 
 if __name__ == "__main__":
     main()

@@ -1,17 +1,8 @@
-# ==========================================
-# N.O.V.A. - Interactive Multi-Turn Skills & Games Router
-# Multi-turn conversational mini-games (Trivia, Math Quiz, Coin Flip, Riddles)
-# with short-term dialogue context management and seamless loop return
-# Fully compatible with Python 3.14.7 runtime
-# ==========================================
 import random
 import re
 from typing import Tuple, Optional, Dict, Any, List, Callable
 from sound_utils import play_chime
 
-# -------------------------------------------------------------
-# 1. TRIVIA CHALLENGE SKILL
-# -------------------------------------------------------------
 TRIVIA_QUESTIONS = [
     {
         "q": "What was the name of the first artificial Earth satellite launched in 1957?",
@@ -77,15 +68,12 @@ class TriviaSkill:
         )
 
     def handle_turn(self, query: str) -> Tuple[str, bool]:
-        """Returns: (response_text, is_finished)"""
         q_clean = query.lower().strip()
         q_data = self.deck[self.current_round - 1]
 
-        # Check for hint request
         if "hint" in q_clean:
             return f"Intel hint, Boss: {q_data['hint']} What is your answer?", False
 
-        # Evaluate answer
         is_correct = any(ans in q_clean for ans in q_data["answers"])
 
         if is_correct:
@@ -97,13 +85,11 @@ class TriviaSkill:
             correct_ans = q_data["answers"][0].title()
             feedback = f"Negative, Boss. The target answer was {correct_ans}. {q_data['fact']}"
 
-        # Check if more rounds remain
         if self.current_round < self.num_rounds:
             self.current_round += 1
             next_q = self.deck[self.current_round - 1]["q"]
             return f"{feedback} Moving to Round {self.current_round}: {next_q}", False
         else:
-            # Game complete
             play_chime("alert")
             final_msg = (
                 f"{feedback} Challenge completed, Boss! Your tactical score is {self.score} out of {self.num_rounds}. "
@@ -112,10 +98,6 @@ class TriviaSkill:
             )
             return final_msg, True
 
-
-# -------------------------------------------------------------
-# 2. TACTICAL MATH QUIZ SKILL
-# -------------------------------------------------------------
 class MathQuizSkill:
     def __init__(self, num_rounds: int = 3):
         self.num_rounds = num_rounds
@@ -147,7 +129,6 @@ class MathQuizSkill:
         numbers = re.findall(r'-?\d+', query)
         user_num = int(numbers[0]) if numbers else None
 
-        # Convert simple spoken words if no digits
         word_to_num = {
             "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
             "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "twenty": 20,
@@ -182,13 +163,9 @@ class MathQuizSkill:
                 "Resuming regular command monitor."
             ), True
 
-
-# -------------------------------------------------------------
-# 3. COIN FLIP & ODDS SKILL
-# -------------------------------------------------------------
 class CoinFlipSkill:
     def __init__(self):
-        self.state = "awaiting_call" # 'awaiting_call' or 'awaiting_play_again'
+        self.state = "awaiting_call"
 
     def start(self) -> str:
         self.state = "awaiting_call"
@@ -227,10 +204,6 @@ class CoinFlipSkill:
 
         return "Returning to main assistant loop, Boss.", True
 
-
-# -------------------------------------------------------------
-# 4. TACTICAL RIDDLE SKILL
-# -------------------------------------------------------------
 RIDDLES = [
     {
         "riddle": "I have branches, but no fruit, trunk or leaves. What am I?",
@@ -280,44 +253,32 @@ class RiddleSkill:
             play_chime("error")
             return f"Negative, Boss. That is not it. You have {3 - self.attempts} attempts remaining, or ask for a hint.", False
 
-
-# -------------------------------------------------------------
-# MASTER SKILL ROUTER & SESSION MANAGER
-# -------------------------------------------------------------
 class SkillRouter:
     def __init__(self):
         self.active_skill: Optional[Any] = None
         self.skill_name: str = ""
 
     def is_session_active(self) -> bool:
-        """True if user is currently inside an active multi-turn game."""
         return self.active_skill is not None
 
     def check_activation(self, query: str) -> Tuple[bool, str]:
-        """
-        Detects if user speech query triggers the launch of a conversational mini-game.
-        """
         q = query.lower().strip()
 
-        # Trivia
         if any(p in q for p in ["play trivia", "start trivia", "trivia game", "trivia challenge", "let's do trivia"]):
             self.active_skill = TriviaSkill(num_rounds=3)
             self.skill_name = "Trivia"
             return True, self.active_skill.start()
 
-        # Math Quiz
         if any(p in q for p in ["math quiz", "math game", "mental math", "math challenge", "test my math"]):
             self.active_skill = MathQuizSkill(num_rounds=3)
             self.skill_name = "MathQuiz"
             return True, self.active_skill.start()
 
-        # Coin Flip
         if any(p in q for p in ["flip a coin", "toss a coin", "coin flip", "flip coin", "heads or tails"]):
             self.active_skill = CoinFlipSkill()
             self.skill_name = "CoinFlip"
             return True, self.active_skill.start()
 
-        # Riddle
         if any(p in q for p in ["tell me a riddle", "give me a riddle", "riddle me this", "play riddles"]):
             self.active_skill = RiddleSkill()
             self.skill_name = "Riddle"
@@ -326,13 +287,8 @@ class SkillRouter:
         return False, ""
 
     def process_turn(self, query: str) -> Tuple[str, bool]:
-        """
-        Routes current speech turn to the active conversational skill.
-        Returns: (spoken_response, should_exit_session)
-        """
         q = query.lower().strip()
 
-        # Universal skill exit keywords
         if any(w == q or w in q for w in [
             "exit", "quit", "stop", "cancel", "nevermind", "end game", "stop game", "back to main", "abort"
         ]):
@@ -340,7 +296,6 @@ class SkillRouter:
             self.skill_name = ""
             return "Exiting skill module and returning to main tactical command loop, Boss.", True
 
-        # Process within active skill
         response, is_finished = self.active_skill.handle_turn(query)
         if is_finished:
             self.active_skill = None
@@ -349,5 +304,4 @@ class SkillRouter:
 
         return response, False
 
-# Global singleton router
 skill_router = SkillRouter()

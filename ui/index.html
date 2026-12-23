@@ -10,7 +10,7 @@
   <div class="hud-bg" aria-hidden="true"></div>
 
   <div class="hud-shell">
-    <!-- Top Briefing & Status Strip -->
+
     <header class="status-strip" role="banner">
       <div class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
@@ -41,9 +41,9 @@
       </div>
     </header>
 
-    <!-- Main 2-Column Tactical Grid -->
+
     <main class="hud-main">
-      <!-- Left Column: Animated Arc Orb + Controls + Live Transcript + Sensors -->
+
       <section class="orb-panel" aria-label="Voice Core">
         <div class="orb-stage">
           <div class="orb" id="nova-orb" role="img" aria-label="NOVA status orb: idle">
@@ -98,7 +98,7 @@
         </div>
       </section>
 
-      <!-- Right Column: Chat Stream + Composer + Visible Error/Event Log -->
+
       <section class="chat-panel" aria-label="Command Stream">
         <div class="chat-stream" id="chat-stream" role="log" aria-live="polite" aria-relevant="additions">
           <div class="empty-state" id="empty-state">
@@ -113,13 +113,13 @@
           </div>
         </div>
 
-        <!-- Visible Toast Error Banner -->
+
         <div class="error-banner" id="error-banner" role="alert" hidden>
           <span id="error-banner-text"></span>
           <button type="button" class="btn-icon" id="btn-dismiss-error" aria-label="Dismiss error">&times;</button>
         </div>
 
-        <!-- IME-Safe Composer -->
+
         <form id="chat-form" class="composer">
           <label for="chat-input" class="visually-hidden">Command or message for N.O.V.A.</label>
           <textarea
@@ -130,7 +130,7 @@
           <button type="submit" class="btn btn-primary" id="btn-send">Send</button>
         </form>
 
-        <!-- System & Error Log Panel -->
+
         <details class="log-panel" id="log-panel">
           <summary>
             <span>System &amp; Error Log</span>
@@ -145,7 +145,7 @@
     </main>
   </div>
 
-  <!-- Slide-Over Syntax-Highlighted Code Drawer (Native Modal Dialog) -->
+
   <dialog class="Drawer" id="code-drawer" aria-label="Code Drawer">
     <div class="Drawer-scroller">
       <section class="Drawer-sheet">
@@ -187,7 +187,7 @@
     </div>
   </dialog>
 
-  <!-- Confirmation Modal for Destructive PC Actions -->
+
   <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
     <h2 id="confirm-title">Confirm Tactical Action</h2>
     <p id="confirm-desc">Are you sure?</p>

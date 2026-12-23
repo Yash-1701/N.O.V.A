@@ -1,4 +1,3 @@
-"""Isolated, crash-proof Hinglish voice engine (edge-tts + pygame-ce + PyAudioWPatch + SpeechRecognition)."""
 from __future__ import annotations
 
 import asyncio
@@ -17,39 +16,157 @@ import speech_recognition as sr
 
 from nova_events import event_bus
 
-# Ensure SpeechRecognition always binds PyAudioWPatch when available
 try:
-    import pyaudiowpatch  # type: ignore
+    import pyaudiowpatch
 
     sys.modules["pyaudio"] = pyaudiowpatch
 except Exception as _pa_exc:
-    pyaudiowpatch = None  # type: ignore
+    pyaudiowpatch = None
     event_bus.log("WARNING", "audio_engine", "PyAudioWPatch import failed; falling back to default pyaudio", _pa_exc)
 
 try:
-    import edge_tts  # type: ignore
+    import edge_tts
 except Exception as _edge_exc:
-    edge_tts = None  # type: ignore
+    edge_tts = None
     event_bus.log("WARNING", "audio_engine", "edge-tts unavailable; offline pyttsx3 fallback only", _edge_exc)
 
 try:
-    import pygame  # type: ignore
+    import pygame
 except Exception as _pg_exc:
-    pygame = None  # type: ignore
+    pygame = None
     event_bus.log("WARNING", "audio_engine", "pygame-ce unavailable; offline pyttsx3 fallback only", _pg_exc)
 
 try:
-    import pyttsx3  # type: ignore
+    import pyttsx3
 except Exception:
-    pyttsx3 = None  # type: ignore
+    pyttsx3 = None
 
 DEFAULT_TTS_VOICE = os.getenv("NOVA_TTS_VOICE", "en-IN-NeerjaNeural")
 AUDIO_TEMP_DIR = Path(tempfile.gettempdir()) / "nova_audio"
 
+LANGUAGE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "english": {
+        "code": "en",
+        "label": "English / Hinglish",
+        "voice": "en-IN-NeerjaNeural",
+        "alt_voice": "en-US-AndrewNeural",
+        "stt_locales": ("en-IN", "hi-IN"),
+        "native_script": False,
+        "aliases": ("english", "hinglish", "en", "en-in", "indian english", "default"),
+    },
+    "english_us": {
+        "code": "en-US",
+        "label": "English (US)",
+        "voice": "en-US-AndrewNeural",
+        "alt_voice": "en-US-AriaNeural",
+        "stt_locales": ("en-US", "en-IN"),
+        "native_script": False,
+        "aliases": ("english us", "american english", "us english", "en-us", "american"),
+    },
+    "hindi": {
+        "code": "hi",
+        "label": "Hindi",
+        "voice": "hi-IN-SwaraNeural",
+        "alt_voice": "hi-IN-MadhurNeural",
+        "stt_locales": ("hi-IN", "en-IN"),
+        "native_script": False,
+        "aliases": ("hindi", "hi", "hi-in", "shudh hindi"),
+    },
+    "spanish": {
+        "code": "es",
+        "label": "Spanish",
+        "voice": "es-ES-ElviraNeural",
+        "alt_voice": "es-MX-DaliaNeural",
+        "stt_locales": ("es-ES", "en-IN"),
+        "native_script": True,
+        "aliases": ("spanish", "espanol", "español", "es", "es-es"),
+    },
+    "german": {
+        "code": "de",
+        "label": "German",
+        "voice": "de-DE-KatjaNeural",
+        "alt_voice": "de-DE-ConradNeural",
+        "stt_locales": ("de-DE", "en-IN"),
+        "native_script": True,
+        "aliases": ("german", "deutsch", "de", "de-de"),
+    },
+    "japanese": {
+        "code": "ja",
+        "label": "Japanese",
+        "voice": "ja-JP-NanamiNeural",
+        "alt_voice": "ja-JP-KeitaNeural",
+        "stt_locales": ("ja-JP", "en-IN"),
+        "native_script": True,
+        "aliases": ("japanese", "nihongo", "ja", "ja-jp"),
+    },
+    "italian": {
+        "code": "it",
+        "label": "Italian",
+        "voice": "it-IT-ElsaNeural",
+        "alt_voice": "it-IT-DiegoNeural",
+        "stt_locales": ("it-IT", "en-IN"),
+        "native_script": True,
+        "aliases": ("italian", "italiano", "it", "it-it"),
+    },
+    "french": {
+        "code": "fr",
+        "label": "French",
+        "voice": "fr-FR-DeniseNeural",
+        "alt_voice": "fr-FR-HenriNeural",
+        "stt_locales": ("fr-FR", "en-IN"),
+        "native_script": True,
+        "aliases": ("french", "francais", "français", "fr", "fr-fr"),
+    },
+}
+
+_LANG_ALIAS_MAP: Dict[str, str] = {}
+for _lk, _lv in LANGUAGE_PROFILES.items():
+    _LANG_ALIAS_MAP[_lk] = _lk
+    _LANG_ALIAS_MAP[_lv["label"].lower()] = _lk
+    for _al in _lv["aliases"]:
+        _LANG_ALIAS_MAP[_al.lower()] = _lk
+
+_JAPANESE_SCRIPT_RE = re.compile(r"[\u3040-\u30FF\u4E00-\u9FFF]")
+
+def resolve_language_key(name: str) -> Optional[str]:
+    if not name:
+        return None
+    cleaned = re.sub(r"\s+", " ", name.strip().lower())
+    return _LANG_ALIAS_MAP.get(cleaned)
+
+def detect_language_switch(text: str) -> Optional[Tuple[str, bool]]:
+    if not text:
+        return None
+    low = re.sub(r"\s+", " ", text.lower()).strip(" .!?")
+    alias_alt = "|".join(re.escape(a) for a in sorted(_LANG_ALIAS_MAP.keys(), key=len, reverse=True))
+
+    if re.search(r"\b(?:reset|switch\s+back|back\s+to)\s+(?:to\s+)?(?:the\s+)?(?:language|voice|english|hinglish|default)\b", low):
+        return "english", False
+
+    m_en = re.search(
+        rf"\b(?:speak|talk|reply|respond|chat|answer|switch|change\s+language)\s+(?:to\s+me\s+|with\s+me\s+)?(?:in|to)\s+(?P<lang>{alias_alt})\b",
+        low,
+    )
+    if m_en:
+        key = resolve_language_key(m_en.group("lang"))
+        if key:
+            use_male = bool(re.search(r"\b(?:male|man|boy|madhur|conrad|keita|diego|henri|andrew)\b", low))
+            return key, use_male
+
+    m_hi = re.search(
+        rf"\b(?P<lang>{alias_alt})\s+(?:mein|me|main)\s+(?:baat\s+karo|baat\s+kar|bol|bolo|jawab\s+do|reply\s+karo|sunao)\b",
+        low,
+    )
+    if m_hi:
+        key = resolve_language_key(m_hi.group("lang"))
+        if key:
+            use_male = bool(re.search(r"\b(?:male|man|ladka|madhur|conrad|keita|diego|henri|andrew)\b", low))
+            return key, use_male
+
+    return None
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 
-# Common Hinglish word overrides for clean readable transliteration
 _HINDI_WORD_MAP = {
     "इनोवा": "nova",
     "नोवा": "nova",
@@ -114,9 +231,7 @@ _DEV_MATRAS = {
 }
 _HALANT = "्"
 
-
 def transliterate_devanagari_to_roman(text: str) -> str:
-    """Converts any Devanagari STT fallback output into readable Roman Hinglish."""
     if not text or not _DEVANAGARI_RE.search(text):
         return text
 
@@ -146,7 +261,6 @@ def transliterate_devanagari_to_roman(text: str) -> str:
                     buf.append(_DEV_MATRAS[nxt])
                     i += 2
                     continue
-                # Omit inherent trailing schwa 'a' at word end for natural Hinglish
                 if nxt and _DEVANAGARI_RE.match(nxt):
                     buf.append("a")
                 i += 1
@@ -167,59 +281,56 @@ def transliterate_devanagari_to_roman(text: str) -> str:
         out_words.append("".join(buf))
     return " ".join(out_words)
 
-
 def _normalize_pronunciation(text: str) -> str:
-    """Ensures edge-tts pronounces 'Nova' as a word and never spells N-O-V-A."""
-    # N.O.V.A. / N.O.V.A / N O V A / standalone NOVA -> Nova
     out = re.sub(r"\bN\.?\s*O\.?\s*V\.?\s*A\.?(?=\s|$|[,.!?;:])", "Nova", text, flags=re.IGNORECASE)
     out = re.sub(r"\bNOVA\b", "Nova", out)
-    # Strip stray dots in common acronyms so TTS flows smoothly
     out = re.sub(r"\bA\.I\.(?=\s|$|[,.!?;:])", "AI", out)
     out = re.sub(r"\bP\.C\.(?=\s|$|[,.!?;:])", "PC", out)
     out = re.sub(r"\bU\.I\.(?=\s|$|[,.!?;:])", "UI", out)
     out = re.sub(r"\bI\.D\.(?=\s|$|[,.!?;:])", "ID", out)
     return out
 
+def _normalize_units_and_numbers(text: str, lang_key: str) -> str:
+    out = text
+    if lang_key in ("english", "english_us", "hindi"):
+        out = re.sub(r"(\d+)\s*%", r"\1 percent", out)
+        out = re.sub(r"(\d+)\s*(?:°C|deg(?:rees)?\s*C)\b", r"\1 degrees Celsius", out, flags=re.IGNORECASE)
+        out = re.sub(r"(\d+)\s*km/h\b", r"\1 kilometers per hour", out, flags=re.IGNORECASE)
+        out = re.sub(r"(\d+)\s*(GB|MB|KB|TB|Hz|kHz|ms|fps)\b", r"\1 \2", out)
+    else:
+        out = re.sub(r"(\d+)\s*(GB|MB|KB|TB|Hz|kHz|ms|fps|%)", r"\1 \2", out)
+    return out
 
-def _clean_text_for_speech(text: str) -> str:
-    """Strips markdown syntax, normalizes acronyms, and prevents Devanagari spelling noise."""
+def _clean_text_for_speech(text: str, lang_key: str = "english") -> str:
     if not text:
         return ""
-    # Replace fenced code blocks with a spoken placeholder
     cleaned = re.sub(r"```[\s\S]*?```", " Code block sent to the code drawer. ", text)
-    # Strip inline markdown links [label](url) -> label
     cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", cleaned)
-    # Strip bare URLs
     cleaned = re.sub(r"https?://\S+", "", cleaned)
-    # Strip markdown symbols
     cleaned = cleaned.replace("`", "").replace("**", "").replace("*", "").replace("#", "")
-    # Collapse pipe-delimited table borders
     cleaned = re.sub(r"\|[-:\s]+\|", " ", cleaned)
     cleaned = cleaned.replace("|", ", ")
-    # Normalize pronunciation ("N.O.V.A." -> "Nova")
+    cleaned = _normalize_units_and_numbers(cleaned, lang_key)
     cleaned = _normalize_pronunciation(cleaned)
-    # Collapse whitespace
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
-
 class AudioEngine:
-    """Dedicated-thread TTS playback and lock-safe Hinglish STT engine."""
 
     def __init__(self, voice: str = DEFAULT_TTS_VOICE) -> None:
         self.voice = voice
+        self.active_language: str = "english"
+        self.voice_override: Optional[str] = None
         self.temp_dir = AUDIO_TEMP_DIR
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self._sweep_stale_temp_files()
 
-        # Shared locks to guarantee zero race between TTS, mixer, mic, and PortAudio
         self._mixer_lock = threading.Lock()
         self.mic_lock = threading.Lock()
         self._pa_lock = threading.RLock()
         self._mic_cache: Optional[List[Dict[str, Any]]] = None
         self._mic_cache_ts: float = 0.0
 
-        # Speech queue + cancel control (per-utterance generation prevents races)
         self._tts_queue: "queue.Queue[Optional[Tuple[int, str, bool, Optional[Callable[[], None]]]]]" = queue.Queue()
         self._gen_lock = threading.Lock()
         self._generation: int = 0
@@ -229,7 +340,6 @@ class AudioEngine:
         self._offline_engine: Any = None
         self._current_file: Optional[Path] = None
 
-        # Microphone configuration
         env_mic = os.getenv("NOVA_MIC_INDEX", "").strip()
         self.selected_mic_index: Optional[int] = int(env_mic) if env_mic.isdigit() else None
         self.last_spoken_text: str = ""
@@ -238,11 +348,7 @@ class AudioEngine:
         self._init_mixer()
         self._start_tts_worker()
 
-    # ------------------------------------------------------------------
-    # Temp directory & pygame-ce safety helpers
-    # ------------------------------------------------------------------
     def _sweep_stale_temp_files(self) -> None:
-        """Removes leftover MP3 files from previous crashed sessions."""
         try:
             for item in self.temp_dir.glob("nova_tts_*.mp3"):
                 try:
@@ -279,7 +385,6 @@ class AudioEngine:
                     pygame.mixer.music.unload()
             except Exception as exc:
                 event_bus.log("WARNING", "audio_engine", "mixer unload error", exc)
-        # Allow Windows kernel to release the MP3 file handle
         time.sleep(0.08)
 
     def _is_cancelled(self, gen: int) -> bool:
@@ -317,9 +422,6 @@ class AudioEngine:
                 time.sleep(delay)
         event_bus.log("WARNING", "audio_engine", f"Temp audio file still locked after retries: {path.name}")
 
-    # ------------------------------------------------------------------
-    # Dedicated TTS worker thread
-    # ------------------------------------------------------------------
     def _start_tts_worker(self) -> None:
         if self._tts_thread and self._tts_thread.is_alive():
             return
@@ -349,10 +451,49 @@ class AudioEngine:
                 self._offline_engine = False
         return self._offline_engine if self._offline_engine is not False else None
 
-    async def _synthesize_edge_tts(self, text: str, output_path: Path) -> None:
+    def set_language(self, lang_key: str, *, use_alt_voice: bool = False) -> Dict[str, Any]:
+        resolved = resolve_language_key(lang_key) or "english"
+        profile = LANGUAGE_PROFILES[resolved]
+        self.active_language = resolved
+        self.voice_override = profile["alt_voice"] if use_alt_voice else profile["voice"]
+        self.voice = self.voice_override
+        event_bus.log(
+            "INFO",
+            "audio_engine",
+            f"Language switched to {profile['label']} (voice={self.voice}, stt={profile['stt_locales']}).",
+        )
+        event_bus.emit("language", self.get_language_state())
+        return self.get_language_state()
+
+    def get_stt_locales(self) -> Tuple[str, ...]:
+        profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        return tuple(profile["stt_locales"])
+
+    def get_language_state(self) -> Dict[str, Any]:
+        profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        return {
+            "language": self.active_language,
+            "code": profile["code"],
+            "label": profile["label"],
+            "voice": self.voice,
+            "stt_locales": list(profile["stt_locales"]),
+            "native_script": bool(profile["native_script"]),
+        }
+
+    def _select_effective_voice(self, spoken_text: str) -> str:
+        if _JAPANESE_SCRIPT_RE.search(spoken_text):
+            return LANGUAGE_PROFILES["japanese"]["voice"]
+        if self.active_language == "hindi":
+            tech_or_num = re.findall(r"\b(?:CPU|RAM|GB|MB|KB|TB|API|URL|GPU|SSD|FPS|HTML|CSS|JS|SQL|JSON|PC|AI|UI|ID|HTTP|HTTPS)\b|\d+", spoken_text)
+            if tech_or_num:
+                return LANGUAGE_PROFILES["english"]["voice"]
+        return self.voice
+
+    async def _synthesize_edge_tts(self, text: str, output_path: Path, voice: Optional[str] = None) -> None:
         if edge_tts is None:
             raise RuntimeError("edge-tts package is not installed")
-        communicate = edge_tts.Communicate(text, self.voice)
+        target_voice = voice or self.voice
+        communicate = edge_tts.Communicate(text, target_voice)
         await communicate.save(str(output_path))
 
     def _play_offline_fallback(self, text: str) -> None:
@@ -368,22 +509,22 @@ class AudioEngine:
             event_bus.log("ERROR", "audio_engine", "Offline pyttsx3 playback failed", exc)
 
     def _speak_once(self, gen: int, text: str, save: bool = True) -> None:
-        spoken = _clean_text_for_speech(text)
+        spoken = _clean_text_for_speech(text, lang_key=self.active_language)
         if not spoken or self._is_cancelled(gen):
             return
         if save:
             self.last_spoken_text = spoken
 
+        effective_voice = self._select_effective_voice(spoken)
         self._speaking_event.set()
-        event_bus.set_state("speaking", "Speaking response...")
+        event_bus.set_state("speaking", f"Speaking ({effective_voice})...")
 
         tmp_path = self.temp_dir / f"nova_tts_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.mp3"
         self._current_file = tmp_path
 
         try:
             if edge_tts is not None and pygame is not None:
-                # Synthesize cleanly on an isolated event loop inside this worker thread
-                asyncio.run(self._synthesize_edge_tts(spoken, tmp_path))
+                asyncio.run(self._synthesize_edge_tts(spoken, tmp_path, voice=effective_voice))
 
                 if self._is_cancelled(gen):
                     return
@@ -408,7 +549,6 @@ class AudioEngine:
                         busy = pygame.mixer.get_init() and pygame.mixer.music.get_busy()
                     if not busy:
                         break
-                    # Check Escape key on Windows for hardware barge-in
                     if sys.platform == "win32":
                         try:
                             import ctypes
@@ -458,9 +598,6 @@ class AudioEngine:
                         event_bus.log("WARNING", "audio_engine", "TTS on_done callback failed", cb_exc)
                 self._tts_queue.task_done()
 
-    # ------------------------------------------------------------------
-    # Public TTS API
-    # ------------------------------------------------------------------
     def is_speaking(self) -> bool:
         return self._speaking_event.is_set()
 
@@ -473,7 +610,6 @@ class AudioEngine:
         interrupt: bool = False,
         on_done: Optional[Callable[[], None]] = None,
     ) -> None:
-        """Queues text for TTS playback without blocking the UI or asyncio loop."""
         if self._shutdown_event.is_set() or not text or not text.strip():
             return
         if interrupt:
@@ -496,10 +632,8 @@ class AudioEngine:
             self._tts_queue.put((gen, text, save, on_done))
 
     def stop_speaking(self, silent: bool = False) -> None:
-        """Instant barge-in: halts active playback and drains any queued utterances."""
         with self._gen_lock:
             self._generation += 1
-        # Drain queue
         while True:
             try:
                 item = self._tts_queue.get_nowait()
@@ -521,15 +655,7 @@ class AudioEngine:
             if event_bus.state == "speaking":
                 event_bus.set_state("idle", "Speech stopped")
 
-    # ------------------------------------------------------------------
-    # Microphone enumeration & Hinglish STT API
-    # ------------------------------------------------------------------
     def list_microphones(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
-        """Lists valid input microphones, excluding WASAPI [Loopback] output mirrors.
-
-        Thread-safe and cached (30s TTL) because PortAudio/PyAudioWPatch init/terminate
-        is not safe to invoke concurrently across threads.
-        """
         now = time.time()
         with self._pa_lock:
             if not force_refresh and self._mic_cache is not None and (now - self._mic_cache_ts) < 30.0:
@@ -539,7 +665,7 @@ class AudioEngine:
             pa_mod = pyaudiowpatch
             if pa_mod is None:
                 try:
-                    import pyaudio  # type: ignore
+                    import pyaudio
 
                     pa_mod = pyaudio
                 except Exception as exc:
@@ -590,7 +716,6 @@ class AudioEngine:
             return devices
 
     def set_microphone(self, device_index: Optional[int]) -> Dict[str, Any]:
-        """Selects preferred microphone device index (None = auto/default)."""
         if device_index is not None:
             valid = {d["index"] for d in self.list_microphones()}
             if device_index not in valid:
@@ -603,13 +728,11 @@ class AudioEngine:
         return {"ok": True, "selected": self.selected_mic_index}
 
     def _candidate_mic_indices(self) -> List[Optional[int]]:
-        """Builds an ordered fallback list of valid non-loopback mic indices."""
         candidates: List[Optional[int]] = []
         if self.selected_mic_index is not None:
             candidates.append(self.selected_mic_index)
-        candidates.append(None)  # System default
+        candidates.append(None)
         mics = self.list_microphones()
-        # Prefer default or real hardware mics over virtual mappers
         for mic in sorted(mics, key=lambda d: (not d["is_default"], "mapper" in d["name"].lower())):
             idx = mic["index"]
             if idx not in candidates:
@@ -627,7 +750,6 @@ class AudioEngine:
         emit_transcript_events: bool = True,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
-        """Captures one utterance with PyAudioWPatch + SpeechRecognition (en-IN primary, hi-IN fallback)."""
         if self._shutdown_event.is_set() or (cancel_event and cancel_event.is_set()):
             return {"ok": False, "text": "", "language": "", "error": "cancelled"}
 
@@ -680,17 +802,20 @@ class AudioEngine:
                 event_bus.log("ERROR", "audio_engine", f"Speech capture failed: {self.last_error}")
                 return {"ok": False, "text": "", "language": "", "error": self.last_error}
 
-            # Primary: en-IN (clean English/Roman script). Fallback: hi-IN transliterated to Roman.
             transcript = ""
             detected_lang = ""
-            for lang in ("en-IN", "hi-IN"):
+            locales = self.get_stt_locales()
+            for lang in locales:
                 try:
                     res = recognizer.recognize_google(audio, language=lang)
                     if res and res.strip():
                         raw_text = res.strip()
-                        if lang == "hi-IN" and _DEVANAGARI_RE.search(raw_text):
+                        if lang == "hi-IN" and _DEVANAGARI_RE.search(raw_text) and self.active_language != "hindi":
                             transcript = transliterate_devanagari_to_roman(raw_text)
                             detected_lang = "en-IN (from hi-IN)"
+                        elif lang == "hi-IN" and _DEVANAGARI_RE.search(raw_text):
+                            transcript = transliterate_devanagari_to_roman(raw_text)
+                            detected_lang = "hi-IN (roman)"
                         else:
                             transcript = raw_text
                             detected_lang = lang
@@ -707,7 +832,6 @@ class AudioEngine:
             if not transcript:
                 return {"ok": False, "text": "", "language": "", "error": last_err or "no_speech"}
 
-            # Final guard: never leak raw Devanagari into transcript UI or chat log
             if _DEVANAGARI_RE.search(transcript):
                 transcript = transliterate_devanagari_to_roman(transcript)
 
@@ -726,7 +850,6 @@ class AudioEngine:
                 event_bus.set_state("idle", "Standing by")
 
     def test_tts(self, text: str = "Systems check complete. Nova voice engine online, Boss.") -> Dict[str, Any]:
-        """Runs a synchronous TTS smoke test (synth + load + play + cleanup)."""
         t0 = time.time()
         try:
             self.speak(text, save=False, block=True, interrupt=True)
@@ -737,7 +860,6 @@ class AudioEngine:
             return {"ok": False, "error": str(exc)}
 
     def shutdown(self) -> None:
-        """Gracefully stops TTS worker, unloads mixer, and sweeps temp files."""
         self._shutdown_event.set()
         self.stop_speaking(silent=True)
         try:

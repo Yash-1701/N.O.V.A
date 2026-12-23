@@ -1,4 +1,3 @@
-"""Unified cross-platform media & OTT app launcher for N.O.V.A."""
 from __future__ import annotations
 
 import argparse
@@ -16,14 +15,10 @@ from media_controller import media_controller
 from nova_events import event_bus
 
 try:
-    import pyautogui  # type: ignore
+    import pyautogui
 except Exception:
-    pyautogui = None  # type: ignore
+    pyautogui = None
 
-
-# ------------------------------------------------------------------
-# Single Platform Registry (extend here to add new apps/services)
-# ------------------------------------------------------------------
 PLATFORM_REGISTRY: Dict[str, Dict[str, Any]] = {
     "prime_video": {
         "display_name": "Prime Video",
@@ -137,7 +132,6 @@ PLATFORM_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Build longest-first alias lookup table and regex alternation
 _ALIAS_TO_PLATFORM: Dict[str, str] = {}
 for _key, _info in PLATFORM_REGISTRY.items():
     _ALIAS_TO_PLATFORM[_key] = _key
@@ -148,7 +142,6 @@ for _key, _info in PLATFORM_REGISTRY.items():
 _SORTED_ALIASES = sorted(_ALIAS_TO_PLATFORM.keys(), key=len, reverse=True)
 _PLATFORM_ALT = "|".join(re.escape(a) for a in _SORTED_ALIASES)
 
-# Category & filler tokens that represent bare browse requests (e.g. "movie on prime")
 _BARE_CATEGORY_WORDS = {
     "movie": "movie",
     "movies": "movie",
@@ -190,7 +183,6 @@ _MOVIE_HINTS = (
     "season", "anime", "documentary", "drama", "thriller", "action movie",
 )
 
-# Phrases that should NEVER be captured as implicit media commands
 _NON_MEDIA_PREFIXES = (
     "turn on", "turn off", "switch on", "switch off", "power on", "power off",
     "set timer", "set a timer", "set reminder", "remind me", "set alarm", "wake me",
@@ -206,26 +198,23 @@ _TRAILING_HINGLISH_VERBS = r"(?:\s+(?:chala|chalao|laga|lagao|play\s*karo|play\s
 _LEADING_VERBS = r"(?:(?:please|pls|bhai|nova|hey\s+nova|ok\s+nova)\s+)*(?:play|watch|open|stream|search|find|put\s+on|start|chala|chalao|laga|lagao|dikhao)\s+"
 _TRAILING_NOISE = re.compile(r"\s+(?:please|pls|now|for\s+me|yaar|bhai|karo|kar|de|do)$", re.IGNORECASE)
 
-
 @dataclass
 class MediaRequest:
     raw: str
     title: str
     platform: Optional[str]
-    action: str  # "play", "browse", "search"
-    media_type: Optional[str] = None  # "music", "video", "movie", "show", None
+    action: str
+    media_type: Optional[str] = None
     explicit_platform: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
-
 
 def resolve_platform_alias(name: Optional[str]) -> Optional[str]:
     if not name:
         return None
     cleaned = re.sub(r"\s+", " ", name.strip().lower())
     return _ALIAS_TO_PLATFORM.get(cleaned)
-
 
 def infer_media_type(title: str, explicit_type: Optional[str] = None) -> Optional[str]:
     if explicit_type:
@@ -248,15 +237,12 @@ def infer_media_type(title: str, explicit_type: Optional[str] = None) -> Optiona
         return "movie"
     return None
 
-
 def _clean_title(title: str) -> str:
     t = re.sub(r"\s+", " ", title.strip(" ,.!?:;\"'"))
     t = re.sub(_LEADING_VERBS, "", t, flags=re.IGNORECASE).strip()
     t = _TRAILING_NOISE.sub("", t).strip(" ,.!?:;\"'")
-    # Strip trailing Hinglish playback verbs when standalone
     t = re.sub(r"\s+(?:chala|chalao|laga|lagao|dikha|dikhao|khol|kholo)$", "", t, flags=re.IGNORECASE).strip()
     return t
-
 
 _PRONOUN_REFS = {
     "it", "this", "that", "iska", "uska", "iske", "uske", "yeh", "ye", "woh", "wo",
@@ -264,9 +250,7 @@ _PRONOUN_REFS = {
     "iska video", "uska video", "something", "anything", "again", "next", "previous",
 }
 
-
 def _strip_media_type_prefix(title: str) -> Tuple[str, Optional[str]]:
-    """Strips leading generic nouns like 'video', 'a song', 'movie' from play queries."""
     m = re.match(
         r"^(?:(?:a|an|the|ek)\s+)?(?P<kind>video|clip|tutorial|song|track|music|gaana|movie|film|show|series)\s+(?:of|on|about|for\s+)?(?P<rest>.+)$",
         title.strip(),
@@ -286,33 +270,26 @@ def _strip_media_type_prefix(title: str) -> Tuple[str, Optional[str]]:
         return rest, "movie"
     return rest, "show"
 
-
 def is_pronoun_reference(text: str) -> bool:
-    """True when a command references prior conversation context ('iska video chala de')."""
     low = re.sub(r"[^\w\s]", "", text.lower()).strip()
     if low in _PRONOUN_REFS:
         return True
     tokens = set(low.split())
     return bool(tokens & {"iska", "uska", "iske", "uske", "pehle", "dusra", "wala"})
 
-
 def parse_media_request(text: str) -> Optional[MediaRequest]:
-    """Parses flexible English & Hinglish media requests into MediaRequest, or None if not media."""
     raw = text.strip()
     if not raw:
         return None
 
     low = re.sub(r"\s+", " ", raw.lower()).strip(" .!?")
-    # Strip wake-word lead-in
     low = re.sub(r"^(?:hey\s+nova|ok\s+nova|hi\s+nova|nova)[,\s]+", "", low).strip()
     if not low:
         return None
 
-    # Ignore non-media commands early
     if any(low.startswith(prefix) for prefix in _NON_MEDIA_PREFIXES):
         return None
 
-    # 1. Hinglish "<platform> pe/par <title> [chala/lagao/dikhao]"
     m_hp1 = re.match(
         rf"^(?P<plat>{_PLATFORM_ALT})\s+(?:pe|par|p|mein|me|main)\s+(?P<title>.+?){_TRAILING_HINGLISH_VERBS}$",
         low,
@@ -323,7 +300,6 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         title = _clean_title(m_hp1.group("title"))
         return _build_request(raw, title, plat, explicit_platform=True)
 
-    # 2. Hinglish "<title> pe/par <platform> [chala/lagao/dikhao]" (e.g., "KGF 2 pe hotstar chala")
     m_hp2 = re.match(
         rf"^(?P<title>.+?)\s+(?:pe|par|p|mein|me|main)\s+(?P<plat>{_PLATFORM_ALT}){_TRAILING_HINGLISH_VERBS}$",
         low,
@@ -334,7 +310,6 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         title = _clean_title(m_hp2.group("title"))
         return _build_request(raw, title, plat, explicit_platform=True)
 
-    # 3. English "[play/watch/open/...] <title> on/in/at/via/from <platform>"
     m_en = re.match(
         rf"^(?:{_LEADING_VERBS})?(?P<title>.+?)\s+(?:on|in|at|via|from)\s+(?P<plat>{_PLATFORM_ALT}){_TRAILING_HINGLISH_VERBS}$",
         low,
@@ -343,11 +318,9 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
     if m_en:
         plat = resolve_platform_alias(m_en.group("plat"))
         title = _clean_title(m_en.group("title"))
-        # Guard against generic English like "help on prime"
         if title and title not in ("help", "info", "account", "login", "price", "cost", "plan", "subscription"):
             return _build_request(raw, title, plat, explicit_platform=True)
 
-    # 4. Bare platform open: "open prime", "launch netflix", "open yt"
     m_bare = re.match(
         rf"^(?:open|launch|start|khol|kholo)\s+(?P<plat>{_PLATFORM_ALT})$",
         low,
@@ -357,7 +330,6 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         plat = resolve_platform_alias(m_bare.group("plat"))
         return MediaRequest(raw=raw, title="", platform=plat, action="browse", media_type=None, explicit_platform=True)
 
-    # 5. Shorthand "watch <title> <platform>" or "play <title> <platform>" (no 'on'/'in')
     m_short = re.match(
         rf"^(?:play|watch|stream|open)\s+(?P<title>.+?)\s+(?P<plat>{_PLATFORM_ALT})$",
         low,
@@ -368,7 +340,6 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         title = _clean_title(m_short.group("title"))
         return _build_request(raw, title, plat, explicit_platform=True)
 
-    # 6. Implicit platform request: "play video <topic>", "play <title>", "watch <title>", "<title> chala/lagao"
     m_imp = re.match(
         rf"^(?:play|watch|stream|put\s+on|listen\s+to)\s+(?P<title>.+)$",
         low,
@@ -378,7 +349,6 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         raw_t = _clean_title(m_imp.group("title"))
         if raw_t and raw_t not in ("music", "something", "it", "this", "that", "again"):
             clean_t, forced_type = _strip_media_type_prefix(raw_t)
-            # If the user refers to prior context ("play its video", "play that"), let Gemini history resolve it
             if clean_t.lower() in _PRONOUN_REFS:
                 return None
             req = _build_request(raw, clean_t, None, explicit_platform=False)
@@ -404,13 +374,10 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
 
     return None
 
-
 def _build_request(raw: str, cleaned_title: str, platform: Optional[str], explicit_platform: bool) -> MediaRequest:
-    # Preserve original casing from raw text when possible
     display_title = _recover_casing(raw, cleaned_title)
     low_title = cleaned_title.lower().strip()
 
-    # Detect bare category requests ("movie on prime", "something on netflix")
     if not low_title or low_title in _BARE_CATEGORY_WORDS:
         cat_type = _BARE_CATEGORY_WORDS.get(low_title, "browse")
         return MediaRequest(
@@ -432,7 +399,6 @@ def _build_request(raw: str, cleaned_title: str, platform: Optional[str], explic
         explicit_platform=explicit_platform,
     )
 
-
 def _recover_casing(raw: str, cleaned_lower: str) -> str:
     if not cleaned_lower:
         return ""
@@ -441,12 +407,7 @@ def _recover_casing(raw: str, cleaned_lower: str) -> str:
         return raw[idx : idx + len(cleaned_lower)].strip()
     return cleaned_lower.title()
 
-
-# ------------------------------------------------------------------
-# Platform Selection & Dispatch
-# ------------------------------------------------------------------
 def build_platform_url(platform: str, title: str = "", media_type: Optional[str] = None) -> str:
-    """Builds the exact home/movies or encoded search URL for a platform."""
     info = PLATFORM_REGISTRY.get(platform)
     if not info:
         raise ValueError(f"Unknown platform '{platform}'.")
@@ -459,14 +420,12 @@ def build_platform_url(platform: str, title: str = "", media_type: Optional[str]
         encoded = urllib.parse.quote(title.strip())
     return str(info["search_url"]).format(query=encoded)
 
-
 def resolve_platform_for_request(
     title: str,
     platform: Optional[str] = None,
     media_type: Optional[str] = None,
     lookup_fn: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Tuple[str, str]:
-    """Selects the canonical platform key and a short reason string."""
     if platform:
         canon = resolve_platform_alias(platform)
         if canon:
@@ -480,7 +439,6 @@ def resolve_platform_for_request(
     if inferred == "video":
         return "youtube", "inferred_video"
 
-    # Movie / show / ambiguous title -> try India OTT lookup (JustWatch / Gemini Search grounding)
     if title.strip() and lookup_fn is not None:
         try:
             suggested = lookup_fn(title.strip())
@@ -490,26 +448,20 @@ def resolve_platform_for_request(
         except Exception as exc:
             event_bus.log("WARNING", "media_router", f"India OTT lookup failed for '{title}'", exc)
 
-    # Safe fallback: YouTube if ambiguous/unknown
     return ("prime_video" if inferred == "movie" else "youtube"), "default_fallback"
 
-
 def should_auto_dispatch_media(parsed: Optional[MediaRequest]) -> bool:
-    """True for explicit platform overrides or unambiguous implicit video/music commands."""
     if parsed is None:
         return False
     if parsed.explicit_platform:
         return True
     if is_pronoun_reference(parsed.raw):
         return False
-    # Auto-route clear video/tutorial/gameplay/trailer & music commands directly
     if parsed.media_type in ("video", "music") and bool(parsed.title):
         return True
     return False
 
-
 def _maybe_best_effort_autoplay(platform: str, delay_s: float = 3.5) -> bool:
-    """Optional, user-approved best-effort UI automation to press Enter on a loaded search page."""
     if pyautogui is None:
         return False
     try:
@@ -521,7 +473,6 @@ def _maybe_best_effort_autoplay(platform: str, delay_s: float = 3.5) -> bool:
         event_bus.log("WARNING", "media_router", f"Best-effort autoplay failed for {platform}", exc)
         return False
 
-
 def open_media(
     title: str,
     platform: Optional[str] = None,
@@ -532,7 +483,6 @@ def open_media(
     lookup_fn: Optional[Callable[[str], Optional[str]]] = None,
     speak_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Resolves platform, announces selection briefly, and launches playback/search."""
     clean_title = (title or "").strip()
     canon_platform, reason = resolve_platform_for_request(
         clean_title,
@@ -574,7 +524,6 @@ def open_media(
 
     event_bus.log("INFO", "media_router", f"{announcement} (reason={reason})")
 
-    # --- Platform-specific smart dispatch ---
     if canon_platform == "youtube":
         if clean_title:
             try:
@@ -604,7 +553,6 @@ def open_media(
                 result["url"] = sp_res.get("uri") or url
                 result["message"] = sp_res.get("message", announcement)
                 return result
-            # Spotify failed -> fallback to web search URL or YouTube if music auto-inferred
             if reason == "inferred_music":
                 yt_res = media_controller.play_youtube(clean_title, open_video=True)
                 result["platform"] = "youtube"
@@ -617,11 +565,10 @@ def open_media(
             webbrowser.open(url)
             result["message"] = announcement
             return result
-        # Bare Spotify open
         app_uri = info.get("app_uri")
         if app_uri and sys.platform == "win32":
             try:
-                os.startfile(app_uri)  # type: ignore[attr-defined]
+                os.startfile(app_uri)
                 result["launch_method"] = "app_uri"
                 result["message"] = announcement
                 return result
@@ -631,11 +578,10 @@ def open_media(
         result["message"] = announcement
         return result
 
-    # --- All other OTT & Music platforms (Prime Video, Netflix, JioHotstar, ZEE5, SonyLIV, MX, JioSaavn, Apple Music) ---
     launched = False
     if not clean_title and info.get("app_uri") and sys.platform == "win32":
         try:
-            os.startfile(info["app_uri"])  # type: ignore[attr-defined]
+            os.startfile(info["app_uri"])
             result["launch_method"] = "app_uri"
             launched = True
         except Exception as exc:
@@ -651,7 +597,6 @@ def open_media(
     result["message"] = announcement
     return result
 
-
 def list_platforms() -> List[Dict[str, Any]]:
     return [
         {
@@ -663,10 +608,6 @@ def list_platforms() -> List[Dict[str, Any]]:
         for k, v in PLATFORM_REGISTRY.items()
     ]
 
-
-# ------------------------------------------------------------------
-# Built-in Unit Tests (`python media_router.py --test`)
-# ------------------------------------------------------------------
 def _run_unit_tests() -> int:
     cases = [
         ("play Kalki on prime", "Kalki", "prime_video", "play"),
@@ -735,7 +676,6 @@ def _run_unit_tests() -> int:
     print(f"\nResult: {'ALL PASSED' if failures == 0 else f'{failures} FAILED'}")
     return 0 if failures == 0 else 1
 
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="N.O.V.A. Cross-Platform Media Router")
     parser.add_argument("--test", action="store_true", help="Run parser and dry-run dispatch unit tests")
@@ -757,7 +697,6 @@ def main() -> None:
     print("Supported platforms:")
     for p in list_platforms():
         print(f"  - {p['display_name']} ({p['key']}): {', '.join(p['aliases'])}")
-
 
 if __name__ == "__main__":
     main()

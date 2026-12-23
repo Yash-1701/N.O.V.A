@@ -1,4 +1,4 @@
-/* N.O.V.A. ARKA-Inspired Tactical HUD Client */
+
 (() => {
   'use strict';
 
@@ -64,9 +64,9 @@
     reconnectTimer: null,
   };
 
-  // ---------------------------------------------------------------
-  // Clock & State
-  // ---------------------------------------------------------------
+
+
+
   function tickClock() {
     const now = new Date();
     els.pillClock.textContent = now.toLocaleTimeString([], { hour12: false });
@@ -92,9 +92,9 @@
     els.errorBanner.hidden = true;
   });
 
-  // ---------------------------------------------------------------
-  // Logging
-  // ---------------------------------------------------------------
+
+
+
   function appendLog(entry) {
     const level = (entry.level || 'INFO').toUpperCase();
     if (level === 'WARNING') {
@@ -117,9 +117,9 @@
     els.logList.scrollTop = els.logList.scrollHeight;
   }
 
-  // ---------------------------------------------------------------
-  // Telemetry & Mic List
-  // ---------------------------------------------------------------
+
+
+
   function updateTelemetry(status) {
     if (!status) return;
     if (status.system && status.system.ok) {
@@ -167,9 +167,9 @@
     });
   }
 
-  // ---------------------------------------------------------------
-  // Lightweight Offline Syntax Highlighter (safe DOM nodes)
-  // ---------------------------------------------------------------
+
+
+
   const KEYWORDS = new Set([
     'def', 'class', 'return', 'import', 'from', 'as', 'if', 'elif', 'else', 'for', 'while',
     'try', 'except', 'finally', 'with', 'async', 'await', 'lambda', 'yield', 'pass', 'break',
@@ -211,11 +211,11 @@
     codeEl.appendChild(frag);
   }
 
-  // ---------------------------------------------------------------
-  // Safe Markdown Renderer (supports tables, code blocks, lists, inline bold/code)
-  // ---------------------------------------------------------------
+
+
+
   function appendInlineFormatted(parent, text) {
-    // Handle safe markdown links [label](https://...) alongside bold/inline code/italic
+
     const regex = /(\[[^\]]+\]\((?:https?:\/\/|spotify:)[^\s)]+\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
     let last = 0;
     let m;
@@ -259,7 +259,7 @@
 
   function renderRichText(container, rawText) {
     const text = String(rawText || '');
-    // Split fenced code blocks first
+
     const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
     let last = 0;
     let match;
@@ -312,7 +312,7 @@
       const line = lines[i].trim();
       if (!line) { i += 1; continue; }
 
-      // Markdown Table
+
       if (line.startsWith('|') && i + 1 < lines.length && /^\|[\s:|-]+\|/.test(lines[i + 1].trim())) {
         const wrap = document.createElement('div');
         wrap.className = 'msg-table-wrap';
@@ -328,7 +328,7 @@
         });
         thead.appendChild(trH);
         table.appendChild(thead);
-        i += 2; // skip divider row
+        i += 2;
         const tbody = document.createElement('tbody');
         while (i < lines.length && lines[i].trim().startsWith('|')) {
           const rowLine = lines[i].trim();
@@ -348,7 +348,7 @@
         continue;
       }
 
-      // Bullet list
+
       if (/^[-*•]\s+/.test(line)) {
         const ul = document.createElement('ul');
         while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
@@ -361,7 +361,7 @@
         continue;
       }
 
-      // Headings (#, ##, ###)
+
       const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
       if (hMatch) {
         const tag = hMatch[1].length === 1 ? 'h3' : 'h4';
@@ -373,7 +373,7 @@
         continue;
       }
 
-      // Paragraph
+
       const p = document.createElement('p');
       appendInlineFormatted(p, lines[i]);
       container.appendChild(p);
@@ -438,9 +438,9 @@
     els.chatStream.scrollTop = els.chatStream.scrollHeight;
   }
 
-  // ---------------------------------------------------------------
-  // Code Drawer (Native Modal Dialog + Scroll Snap)
-  // ---------------------------------------------------------------
+
+
+
   const drawerScroller = els.drawer.querySelector('.Drawer-scroller');
   const drawerSheet = els.drawer.querySelector('.Drawer-sheet');
 
@@ -513,7 +513,7 @@
     }
   });
 
-  // Save Code to Workspace
+
   els.btnSaveCode.addEventListener('click', async () => {
     const path = els.savePathInput.value.trim();
     const content = els.drawerCode.textContent || '';
@@ -542,9 +542,9 @@
     }
   });
 
-  // ---------------------------------------------------------------
-  // Copy Button (Modern Web Guidance Invoker Commands + fallback)
-  // ---------------------------------------------------------------
+
+
+
   const copyTimers = new WeakMap();
   let lastCopyMessage = '';
 
@@ -617,9 +617,9 @@
     });
   }
 
-  // ---------------------------------------------------------------
-  // Confirmation Dialog for Destructive PC Actions
-  // ---------------------------------------------------------------
+
+
+
   function openConfirm(item) {
     state.pendingConfirmId = item.id;
     els.confirmDesc.textContent = item.description || 'Confirm this action?';
@@ -651,9 +651,9 @@
   els.btnConfirmOk.addEventListener('click', () => resolveConfirm(true));
   els.btnConfirmCancel.addEventListener('click', () => resolveConfirm(false));
 
-  // ---------------------------------------------------------------
-  // Actions & IME-Safe Composer
-  // ---------------------------------------------------------------
+
+
+
   function sendWs(payload) {
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
       state.ws.send(JSON.stringify(payload));
@@ -687,7 +687,7 @@
     sendChat(val);
   });
 
-  // IME-safe Enter-to-submit (per Modern Web Guidance)
+
   els.chatInput.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
@@ -749,9 +749,9 @@
     }
   });
 
-  // ---------------------------------------------------------------
-  // WebSocket Connection
-  // ---------------------------------------------------------------
+
+
+
   function handleEvent(ev) {
     switch (ev.type) {
       case 'snapshot':

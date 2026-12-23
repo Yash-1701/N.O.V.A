@@ -1,8 +1,3 @@
-# ==========================================
-# N.O.V.A. - Persistent Reminders, Timers & Alarms Engine
-# Multi-threaded background daemon scheduler with SQLite persistence
-# Fully compatible with Python 3.14.7 runtime
-# ==========================================
 import os
 import sqlite3
 import datetime
@@ -25,11 +20,9 @@ class TimerReminderEngine:
         self.init_db()
 
     def set_speech_callback(self, callback: Callable[[str], None]):
-        """Registers N.O.V.A.'s speak() function to deliver spoken alerts."""
         self.speech_callback = callback
 
     def init_db(self):
-        """Initializes SQLite schema for persistent storage of all timers and alerts."""
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute('''
@@ -48,7 +41,6 @@ class TimerReminderEngine:
             conn.commit()
 
     def start(self):
-        """Starts the background scheduler daemon thread."""
         if not self._is_running:
             self._is_running = True
             self._thread = threading.Thread(target=self._daemon_loop, daemon=True, name="NOVA_SchedulerDaemon")
@@ -56,11 +48,9 @@ class TimerReminderEngine:
             print("[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.")
 
     def stop(self):
-        """Stops the daemon scheduler cleanly."""
         self._is_running = False
 
     def _daemon_loop(self):
-        """High-precision daemon loop running every 1 second without blocking."""
         while self._is_running:
             try:
                 self._check_alerts()
@@ -73,7 +63,7 @@ class TimerReminderEngine:
         now_iso = now.strftime("%Y-%m-%d %H:%M:%S")
         today_date = now.strftime("%Y-%m-%d")
         current_hm = now.strftime("%H:%M")
-        current_weekday = now.weekday() # 0 = Monday, 4 = Friday, 5 = Sat, 6 = Sun
+        current_weekday = now.weekday()
 
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
@@ -92,20 +82,17 @@ class TimerReminderEngine:
 
                     should_fire = False
 
-                    # 1. Countdown Timers & Specific Date-Time Reminders
                     if recurring == 'none':
                         if target_time <= now_iso:
                             should_fire = True
                             cursor.execute("UPDATE alerts SET status = 'completed' WHERE id = ?", (alert_id,))
 
-                    # 2. Recurring Weekday Alarms (Mon-Fri at HH:MM)
                     elif recurring == 'weekdays':
                         if current_weekday in [0, 1, 2, 3, 4] and current_hm == target_time:
                             if last_trig != today_date:
                                 should_fire = True
                                 cursor.execute("UPDATE alerts SET last_triggered_date = ? WHERE id = ?", (today_date, alert_id))
 
-                    # 3. Daily Recurring Alarms (Every day at HH:MM)
                     elif recurring == 'daily':
                         if current_hm == target_time:
                             if last_trig != today_date:
@@ -117,13 +104,10 @@ class TimerReminderEngine:
                         self._trigger_alert(a_type, memo, target_time)
 
     def _trigger_alert(self, a_type: str, memo: str, target_time: str):
-        """Asynchronously dispatches chime, desktop toast, and spoken voice notification."""
         def _alert_worker():
-            # 1. Acoustic Alert Chime
             chime_type = "timer" if a_type == "timer" else "alert"
             play_chime(chime_type, block=True)
 
-            # 2. Native Windows Toast
             if a_type == "timer":
                 title = "⏳ N.O.V.A. TIMER EXPIRED"
                 body = f"Timer complete: {memo}"
@@ -132,14 +116,13 @@ class TimerReminderEngine:
                 title = "⏰ N.O.V.A. SCHEDULED ALARM"
                 body = f"Alarm ringing: {memo}"
                 speech_text = f"Wake up, Boss. Scheduled alarm is ringing."
-            else: # reminder
+            else:
                 title = "📌 N.O.V.A. REMINDER"
                 body = f"Reminder: {memo}"
                 speech_text = f"Boss, tactical reminder: {memo}."
 
             show_toast(title, body)
 
-            # 3. Spoken Audio Notice
             if self.speech_callback:
                 try:
                     self.speech_callback(speech_text)
@@ -148,11 +131,7 @@ class TimerReminderEngine:
 
         threading.Thread(target=_alert_worker, daemon=True).start()
 
-    # -------------------------------------------------------------
-    # SCHEDULING CRUD METHODS
-    # -------------------------------------------------------------
     def add_timer(self, duration_seconds: int, memo: str = "Countdown") -> str:
-        """Adds a relative countdown timer."""
         now = datetime.datetime.now()
         target = now + datetime.timedelta(seconds=duration_seconds)
         target_iso = target.strftime("%Y-%m-%d %H:%M:%S")
@@ -172,7 +151,6 @@ class TimerReminderEngine:
         return f"Timer locked for {time_str} ({memo}), Boss. Daemon is monitoring countdown."
 
     def add_reminder(self, target_dt: datetime.datetime, memo: str) -> str:
-        """Adds a scheduled task reminder at a specific timestamp."""
         target_iso = target_dt.strftime("%Y-%m-%d %H:%M:%S")
         now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -189,19 +167,17 @@ class TimerReminderEngine:
         return f"Reminder established for {time_display}: '{memo}', Boss."
 
     def add_alarm(self, time_hm: str, recurring: str = 'none', memo: str = "Wake Up") -> str:
-        """Adds an absolute alarm (one-off, daily, or weekdays)."""
         now = datetime.datetime.now()
         now_iso = now.strftime("%Y-%m-%d %H:%M:%S")
 
         if recurring == 'none':
-            # Compute target date/time (today if after now, else tomorrow)
             target_h, target_m = map(int, time_hm.split(":"))
             target_dt = now.replace(hour=target_h, minute=target_m, second=0, microsecond=0)
             if target_dt <= now:
                 target_dt += datetime.timedelta(days=1)
             target_time_val = target_dt.strftime("%Y-%m-%d %H:%M:%S")
         else:
-            target_time_val = time_hm # Store as HH:MM for recurring comparison
+            target_time_val = time_hm
 
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
@@ -216,7 +192,6 @@ class TimerReminderEngine:
         return f"Alarm configured for {time_hm}{recur_desc}, Boss."
 
     def list_active(self) -> str:
-        """Returns a formatted spoken list of active alerts."""
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
                 conn.row_factory = sqlite3.Row
@@ -256,7 +231,6 @@ class TimerReminderEngine:
         return f"Active alerts on docket: {', '.join(summaries)}, Boss."
 
     def cancel_active(self, a_type: Optional[str] = None) -> str:
-        """Cancels active timers, reminders, or alarms."""
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
@@ -270,21 +244,12 @@ class TimerReminderEngine:
         item_str = f"{a_type}s" if a_type else "alerts"
         return f"Cancelled {count} active {item_str}, Boss."
 
-    # -------------------------------------------------------------
-    # NATURAL LANGUAGE INTENT PARSING
-    # -------------------------------------------------------------
     def handle_command(self, query: str) -> Tuple[bool, str]:
-        """
-        Parses natural language phrases for timers, reminders, and recurring alarms.
-        Returns: (handled: bool, response_speech: str)
-        """
         q = query.lower().strip()
 
-        # 1. LIST COMMANDS
         if any(phrase in q for phrase in ["list timers", "list reminders", "list alarms", "what are my reminders", "active timers", "my alarms"]):
             return True, self.list_active()
 
-        # 2. CANCEL COMMANDS
         if "cancel timer" in q or "stop timer" in q or "clear timers" in q:
             return True, self.cancel_active("timer")
         if "cancel reminder" in q or "clear reminders" in q or "delete reminder" in q:
@@ -292,16 +257,13 @@ class TimerReminderEngine:
         if "cancel alarm" in q or "stop alarm" in q or "cancel my alarm" in q:
             return True, self.cancel_active("alarm")
 
-        # 3. COUNTDOWN TIMERS
-        # "Set a timer for 20 minutes", "Set a 5 minute timer", "Timer for 30 seconds"
         timer_match = re.search(r'\b(?:set\s+(?:a\s+)?)?timer\s+for\s+(\d+)\s*(minute|minutes|second|seconds|hour|hours|min|sec|hr)\b', q) or \
                       re.search(r'\b(?:set\s+a\s+)?(\d+)\s*(minute|minutes|second|seconds|hour|hours|min|sec|hr)\s+timer\b', q)
         if timer_match:
             val = int(timer_match.group(1))
             unit = timer_match.group(2).lower()
             memo = "General"
-            
-            # Extract memo if present: "timer for 10 minutes for pasta"
+
             memo_match = re.search(r'timer.*?(?:for|to)\s+(?:boiling|cooking|doing)?\s*([a-zA-Z0-9\s]+)$', q)
             if memo_match and val not in [int(s) for s in re.findall(r'\b\d+\b', memo_match.group(1))]:
                 cand = memo_match.group(1).strip()
@@ -312,8 +274,6 @@ class TimerReminderEngine:
             duration = val * multiplier
             return True, self.add_timer(duration, memo)
 
-        # 4. REMINDERS: "Remind me to submit the assignment in 20 minutes"
-        # Relative: "Remind me to [memo] in [X] [units]"
         rel_remind = re.search(r'\bremind\s+me\s+to\s+(.*?)\s+in\s+(\d+)\s*(minute|minutes|second|seconds|hour|hours|min|hr)\b', q) or \
                      re.search(r'\bremind\s+me\s+in\s+(\d+)\s*(minute|minutes|second|seconds|hour|hours|min|hr)\s+to\s+(.*)', q)
         if rel_remind:
@@ -330,7 +290,6 @@ class TimerReminderEngine:
             target_dt = datetime.datetime.now() + datetime.timedelta(seconds=val * mult)
             return True, self.add_reminder(target_dt, memo)
 
-        # Absolute: "Remind me to [memo] at [time]" or "Remind me at [time] to [memo]"
         abs_remind = re.search(r'\bremind\s+me\s+to\s+(.*?)\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b', q) or \
                      re.search(r'\bremind\s+me\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s+to\s+(.*)', q)
         if abs_remind:
@@ -345,13 +304,11 @@ class TimerReminderEngine:
             if target_dt:
                 return True, self.add_reminder(target_dt, memo)
 
-        # 5. ALARMS & WAKE-UPS: "Wake me up at 7 AM every weekday" / "Set alarm for 6:30 AM"
         alarm_match = re.search(r'\b(?:wake\s+me\s+up|set\s+(?:an\s+)?alarm)\s+(?:for|at)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)(.*?)$', q)
         if alarm_match:
             time_raw = alarm_match.group(1).strip()
             tail = alarm_match.group(2).lower()
-            
-            # Check recurrence
+
             recurring = 'none'
             if "weekday" in tail or "weekdays" in tail or "every weekday" in q:
                 recurring = 'weekdays'
@@ -365,7 +322,6 @@ class TimerReminderEngine:
         return False, ""
 
     def _parse_to_hm(self, time_str: str) -> Optional[str]:
-        """Converts strings like '7 am', '7:30 pm', '14:00', '7' into 24-hr 'HH:MM' format."""
         ts = time_str.lower().strip()
         is_pm = "pm" in ts
         is_am = "am" in ts
@@ -390,7 +346,6 @@ class TimerReminderEngine:
         return f"{h:02d}:{m:02d}"
 
     def _parse_time_string(self, time_str: str) -> Optional[datetime.datetime]:
-        """Parses user time string into a future datetime object."""
         hm = self._parse_to_hm(time_str)
         if not hm:
             return None
@@ -401,5 +356,4 @@ class TimerReminderEngine:
             target += datetime.timedelta(days=1)
         return target
 
-# Global singleton engine
 reminder_engine = TimerReminderEngine()
