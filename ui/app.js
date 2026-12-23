@@ -7,6 +7,7 @@
   const els = {
     body: document.body,
     orb: $('nova-orb'),
+    orbBars: Array.from(document.querySelectorAll('.eq-bars span')),
     stateLabel: $('state-label'),
     stateDetail: $('state-detail'),
     transcript: $('transcript-text'),
@@ -81,14 +82,87 @@
     els.stateLabel.textContent = safe.toUpperCase();
     els.stateDetail.textContent = detail || safe;
     els.orb.setAttribute('aria-label', `NOVA status orb: ${safe}`);
+    if (safe === 'idle' || safe === 'error') {
+      resetOrbBars();
+    }
+  }
+
+  const ORB_REST_SCALE = 0.3;
+  const ORB_BAR_MULTIPLIERS = [0.65, 0.9, 1.25, 0.9, 0.65];
+  const orbAudio = {
+    target: 0,
+    displayed: 0,
+    lastPacketTs: 0,
+    phase: 0,
+    rafId: 0,
+  };
+
+  function applyOrbBars(level) {
+    if (!els.orbBars.length) return;
+    if (level < 0.015) {
+      els.orbBars.forEach((bar) => {
+        bar.style.transform = `scaleY(${ORB_REST_SCALE})`;
+      });
+      return;
+    }
+    orbAudio.phase += 0.32;
+    els.orbBars.forEach((bar, idx) => {
+      const mult = ORB_BAR_MULTIPLIERS[idx] ?? 0.9;
+      const wave = 0.8 + 0.2 * Math.sin(orbAudio.phase + idx * 0.95);
+      const sy = Math.min(1.0, Math.max(ORB_REST_SCALE, ORB_REST_SCALE + (1.0 - ORB_REST_SCALE) * level * mult * wave));
+      bar.style.transform = `scaleY(${sy.toFixed(3)})`;
+    });
+  }
+
+  function stepOrbBars() {
+    const now = performance.now();
+    if (now - orbAudio.lastPacketTs > 250) {
+      orbAudio.target = 0;
+    }
+    orbAudio.displayed += (orbAudio.target - orbAudio.displayed) * 0.45;
+    if (orbAudio.target === 0 && orbAudio.displayed < 0.015) {
+      orbAudio.displayed = 0;
+      orbAudio.rafId = 0;
+      applyOrbBars(0);
+      return;
+    }
+    applyOrbBars(orbAudio.displayed);
+    orbAudio.rafId = requestAnimationFrame(stepOrbBars);
+  }
+
+  function pushAudioLevel(level) {
+    const clamped = Math.max(0, Math.min(1, Number(level) || 0));
+    orbAudio.target = clamped;
+    orbAudio.lastPacketTs = performance.now();
+    if (!orbAudio.rafId) {
+      orbAudio.rafId = requestAnimationFrame(stepOrbBars);
+    }
+  }
+
+  function resetOrbBars() {
+    orbAudio.target = 0;
+    orbAudio.displayed = 0;
+    orbAudio.lastPacketTs = 0;
+    if (orbAudio.rafId) {
+      cancelAnimationFrame(orbAudio.rafId);
+      orbAudio.rafId = 0;
+    }
+    applyOrbBars(0);
   }
 
   function showErrorBanner(text) {
-    els.errorBannerText.textContent = text;
+    const clean = String(text || '').trim();
+    if (!clean) {
+      els.errorBannerText.textContent = '';
+      els.errorBanner.hidden = true;
+      return;
+    }
+    els.errorBannerText.textContent = clean;
     els.errorBanner.hidden = false;
   }
 
   els.btnDismissError.addEventListener('click', () => {
+    els.errorBannerText.textContent = '';
     els.errorBanner.hidden = true;
   });
 
@@ -103,7 +177,10 @@
     } else if (level === 'ERROR' || level === 'CRITICAL') {
       state.errTotal += 1;
       els.errCount.textContent = `${state.errTotal} err`;
-      showErrorBanner(`[${entry.source || 'system'}] ${entry.message}`);
+      const msg = String(entry.message || '').trim();
+      if (msg) {
+        showErrorBanner(`[${entry.source || 'system'}] ${msg}`);
+      }
       els.logPanel.open = true;
     }
 
@@ -744,6 +821,9 @@
       case 'transcript':
         els.transcript.textContent = `${ev.text}${ev.language ? `  [${ev.language}]` : ''}`;
         break;
+      case 'audio_level':
+        pushAudioLevel(ev.level);
+        break;
       case 'message':
         appendMessage(ev.message);
         break;
@@ -765,6 +845,7 @@
         openConfirm(ev.confirmation);
         break;
       case 'shutdown':
+        resetOrbBars();
         setHudState('idle', 'Offline — you may close this window.');
         appendLog({ level: 'INFO', source: 'core', message: ev.message || 'Shutting down.' });
         break;
@@ -780,7 +861,9 @@
     state.ws = ws;
 
     ws.addEventListener('open', () => {
+      els.errorBannerText.textContent = '';
       els.errorBanner.hidden = true;
+      sendWs({ type: 'hud_ready', speak: Boolean(els.ttsToggle.checked) });
     });
     ws.addEventListener('message', (msg) => {
       try {
@@ -790,6 +873,7 @@
       }
     });
     ws.addEventListener('close', () => {
+      resetOrbBars();
       setHudState('error', 'Disconnected from backend. Reconnecting...');
       state.reconnectTimer = setTimeout(connectWs, 2500);
     });

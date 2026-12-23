@@ -142,6 +142,10 @@ class NovaEventBus:
     def emit_transcript(self, text: str, language: str = "", final: bool = False) -> None:
         self.emit("transcript", {"text": text, "language": language, "final": final})
 
+    def emit_audio_level(self, source: str, level: float) -> None:
+        clamped = max(0.0, min(1.0, float(level)))
+        self.emit("audio_level", {"source": source, "level": round(clamped, 3)})
+
     def emit_tool(self, name: str, status: str, summary: str = "") -> None:
         self.emit("tool", {"name": name, "status": status, "summary": summary})
 

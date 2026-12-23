@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import math
 import re
+import struct
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -123,6 +125,72 @@ def _clamp_buffer(seconds: float) -> float:
 
 def _clamp_barge_in_buffer(seconds: float) -> float:
     return max(2.0, min(5.0, float(seconds)))
+
+def _compute_pcm_rms_norm(buf: bytes) -> float:
+    if not buf or len(buf) < 2:
+        return 0.0
+    usable = len(buf) - (len(buf) % 2)
+    raw = buf[:usable]
+    try:
+        import numpy as _np
+
+        samples = _np.frombuffer(raw, dtype=_np.int16).astype(_np.float32)
+        if samples.size == 0:
+            return 0.0
+        rms = float(_np.sqrt(_np.mean(samples * samples)))
+        return min(1.0, rms / 32768.0)
+    except Exception:
+        count = usable // 2
+        if count <= 0:
+            return 0.0
+        total = 0.0
+        for (val,) in struct.iter_unpack("<h", raw):
+            total += float(val * val)
+        return min(1.0, math.sqrt(total / count) / 32768.0)
+
+class _LevelMeterStream:
+
+    def __init__(
+        self,
+        stream: Any,
+        *,
+        is_muted_fn: Callable[[], bool],
+        noise_gate: float = 0.018,
+        gain_ceiling: float = 0.16,
+        min_emit_interval: float = 0.055,
+    ) -> None:
+        self._stream = stream
+        self._is_muted_fn = is_muted_fn
+        self._noise_gate = noise_gate
+        self._gain_ceiling = gain_ceiling
+        self._min_emit_interval = min_emit_interval
+        self._smoothed = 0.0
+        self._last_emit = 0.0
+
+    def read(self, size: int) -> bytes:
+        data = self._stream.read(size)
+        if self._is_muted_fn():
+            return data
+        now = time.monotonic()
+        if now - self._last_emit < self._min_emit_interval:
+            return data
+        self._last_emit = now
+        rms = _compute_pcm_rms_norm(data)
+        if rms < self._noise_gate:
+            gated = 0.0
+        else:
+            gated = min(1.0, (rms - self._noise_gate) / max(0.01, self._gain_ceiling))
+        self._smoothed = (0.55 * self._smoothed) + (0.45 * gated)
+        level = 0.0 if self._smoothed < 0.02 else self._smoothed
+        event_bus.emit_audio_level("mic", level)
+        return data
+
+    def reset_level(self) -> None:
+        self._smoothed = 0.0
+        event_bus.emit_audio_level("mic", 0.0)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 class WakeListener:
 
@@ -372,15 +440,26 @@ class WakeListener:
                     mic = sr.Microphone(device_index=mic_idx) if mic_idx is not None else sr.Microphone()
                     with self.audio._pa_lock:
                         source_cm = mic.__enter__()
+                    orig_stream = getattr(source_cm, "stream", None)
+                    meter: Optional[_LevelMeterStream] = None
                     try:
                         if ambient_duration > 0:
                             recognizer.adjust_for_ambient_noise(source_cm, duration=ambient_duration)
+                        if orig_stream is not None:
+                            meter = _LevelMeterStream(orig_stream, is_muted_fn=self.audio.is_speaking)
+                            source_cm.stream = meter
                         audio = recognizer.listen(
                             source_cm,
                             timeout=timeout,
                             phrase_time_limit=phrase_time_limit,
                         )
                     finally:
+                        if meter is not None:
+                            try:
+                                source_cm.stream = orig_stream
+                            except Exception:
+                                pass
+                            meter.reset_level()
                         with self.audio._pa_lock:
                             mic.__exit__(None, None, None)
                     used_mic = mic_idx

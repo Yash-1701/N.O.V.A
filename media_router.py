@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+import traceback
 import urllib.parse
 import webbrowser
 from dataclasses import asdict, dataclass
@@ -13,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from media_controller import media_controller
 from nova_events import event_bus
+from pc_controller import pc_controller
 
 try:
     import pyautogui
@@ -178,9 +180,12 @@ _VIDEO_HINTS = (
     "podcast", "review", "shorts", "short", "highlights", "walkthrough",
     "video", "live", "stream", "explained", "reaction", "unboxing", "edit",
 )
+_SERIES_HINTS = (
+    "web series", "webseries", "series", "tv show", "show", "episode",
+    "season", "anime", "sitcom", "kdrama", "k-drama",
+)
 _MOVIE_HINTS = (
-    "movie", "film", "cinema", "web series", "series", "show", "episode",
-    "season", "anime", "documentary", "drama", "thriller", "action movie",
+    "movie", "film", "cinema", "documentary", "action movie",
 )
 
 _NON_MEDIA_PREFIXES = (
@@ -249,16 +254,18 @@ def infer_media_type(title: str, explicit_type: Optional[str] = None) -> Optiona
             return "music"
         if et in ("video", "clip", "tutorial", "gameplay", "trailer", "montage", "vlog"):
             return "video"
+        if et in ("show", "series", "web_series", "anime"):
+            return "series"
         if et in ("movie", "film"):
             return "movie"
-        if et in ("show", "series", "web_series", "anime"):
-            return "show"
 
     low = f" {title.lower()} "
     if any(re.search(rf"\b{re.escape(h)}\b", low) for h in _VIDEO_HINTS):
         return "video"
     if any(re.search(rf"\b{re.escape(h)}\b", low) for h in _MUSIC_HINTS):
         return "music"
+    if any(re.search(rf"\b{re.escape(h)}\b", low) for h in _SERIES_HINTS):
+        return "series"
     if any(re.search(rf"\b{re.escape(h)}\b", low) for h in _MOVIE_HINTS):
         return "movie"
     return None
@@ -270,6 +277,8 @@ def _infer_media_kind(title: str, raw: str, media_type: Optional[str]) -> Tuple[
         return "playlist", "top hindi songs"
     if media_type == "video" or infer_media_type(title) == "video":
         return "video", title
+    if media_type in ("series", "show") or infer_media_type(title) == "series" or infer_media_type(raw) == "series":
+        return "series", title
     if media_type == "movie" or infer_media_type(title) == "movie":
         return "movie", title
     if _PLAYLIST_RE.search(low_raw):
@@ -289,7 +298,8 @@ def _clean_title(title: str) -> str:
     t = re.sub(_LEADING_VERBS, "", t, flags=re.IGNORECASE).strip()
     t = _TRAILING_NOISE.sub("", t).strip(" ,.!?:;\"'")
     t = re.sub(r"\s+(?:chala|chalao|laga|lagao|baja|bajao|dikha|dikhao|khol|kholo)$", "", t, flags=re.IGNORECASE).strip()
-    t = re.sub(r"\s+(?:movie|film)$", "", t, flags=re.IGNORECASE).strip() if not re.match(r"^(?:movie|film)$", t, flags=re.IGNORECASE) else t
+    if not re.match(r"^(?:movie|film|web\s*series|series|tv\s+show|show)$", t, flags=re.IGNORECASE):
+        t = re.sub(r"\s+(?:movie|film|web\s*series|series|tv\s+show|show)$", "", t, flags=re.IGNORECASE).strip()
     return t
 
 _PRONOUN_REFS = {
@@ -411,18 +421,22 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         flags=re.IGNORECASE,
     )
     if m_imp:
-        raw_t = _clean_title(m_imp.group("title"))
+        raw_orig = m_imp.group("title").strip()
+        raw_t = _clean_title(raw_orig)
         if raw_t and raw_t not in ("music", "something", "it", "this", "that", "again"):
             clean_t, forced_type = _strip_media_type_prefix(raw_t)
             if clean_t.lower() in _PRONOUN_REFS:
                 return None
-            req = _build_request(raw, clean_t, None, explicit_platform=False, hint_text=raw_t)
+            req = _build_request(raw, clean_t, None, explicit_platform=False, hint_text=raw_orig)
             if forced_type:
                 req.media_type = forced_type
                 if forced_type == "video":
                     req.media_kind = "video"
                 elif forced_type == "movie":
                     req.media_kind = "movie"
+                elif forced_type in ("show", "series"):
+                    req.media_kind = "series"
+                    req.media_type = "series"
             return req
         if raw_t == "music":
             return MediaRequest(raw=raw, title="", platform="spotify", action="browse", media_type="music", media_kind="browse", explicit_platform=False)
@@ -433,16 +447,20 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         flags=re.IGNORECASE,
     )
     if m_imp_hi:
-        raw_t = _clean_title(m_imp_hi.group("title"))
+        raw_orig = m_imp_hi.group("title").strip()
+        raw_t = _clean_title(raw_orig)
         if raw_t and not is_pronoun_reference(raw_t):
             clean_t, forced_type = _strip_media_type_prefix(raw_t)
-            req = _build_request(raw, clean_t, None, explicit_platform=False, hint_text=raw_t)
+            req = _build_request(raw, clean_t, None, explicit_platform=False, hint_text=raw_orig)
             if forced_type:
                 req.media_type = forced_type
                 if forced_type == "video":
                     req.media_kind = "video"
                 elif forced_type == "movie":
                     req.media_kind = "movie"
+                elif forced_type in ("show", "series"):
+                    req.media_kind = "series"
+                    req.media_type = "series"
             return req
 
     return None
@@ -486,13 +504,35 @@ def _build_request(
         explicit_platform=explicit_platform,
     )
 
+_TITLE_MINOR_WORDS = {"of", "the", "and", "in", "on", "at", "to", "for", "a", "an", "ke", "ki", "ka"}
+
+def _normalize_title_case(text: str) -> str:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return ""
+    words = clean.split(" ")
+    out: List[str] = []
+    for idx, w in enumerate(words):
+        if not w:
+            continue
+        if w.isupper() and len(w) >= 2:
+            out.append(w)
+        elif any(c.isupper() for c in w[1:]):
+            out.append(w)
+        elif idx > 0 and w.lower() in _TITLE_MINOR_WORDS:
+            out.append(w.lower())
+        elif w[0].islower():
+            out.append(w[0].upper() + w[1:])
+        else:
+            out.append(w)
+    return " ".join(out)
+
 def _recover_casing(raw: str, cleaned_lower: str) -> str:
     if not cleaned_lower:
         return ""
     idx = raw.lower().find(cleaned_lower)
-    if idx >= 0:
-        return raw[idx : idx + len(cleaned_lower)].strip()
-    return cleaned_lower.title()
+    extracted = raw[idx : idx + len(cleaned_lower)].strip() if idx >= 0 else cleaned_lower
+    return _normalize_title_case(extracted)
 
 def build_platform_url(platform: str, title: str = "", media_type: Optional[str] = None) -> str:
     info = PLATFORM_REGISTRY.get(platform)
@@ -506,6 +546,104 @@ def build_platform_url(platform: str, title: str = "", media_type: Optional[str]
     if platform == "spotify":
         encoded = urllib.parse.quote(title.strip())
     return str(info["search_url"]).format(query=encoded)
+
+OTT_PLATFORMS = ("prime_video", "netflix", "jiohotstar", "jiocinema", "zee5", "sonyliv", "mxplayer")
+
+_OTT_ALLOWED_DOMAINS: Dict[str, Tuple[str, ...]] = {
+    "prime_video": ("primevideo.com", "amazon.in", "amazon.com"),
+    "netflix": ("netflix.com",),
+    "jiohotstar": ("hotstar.com",),
+    "jiocinema": ("jiocinema.com",),
+    "zee5": ("zee5.com",),
+    "sonyliv": ("sonyliv.com",),
+    "mxplayer": ("mxplayer.in",),
+}
+
+def _match_ott_platform_name(pkg_name: str) -> Optional[str]:
+    cname = (pkg_name or "").lower()
+    if "netflix" in cname:
+        return "netflix"
+    if "prime" in cname:
+        return "prime_video"
+    if "hotstar" in cname:
+        return "jiohotstar"
+    if "jiocinema" in cname or "jio cinema" in cname:
+        return "jiocinema"
+    if "zee5" in cname:
+        return "zee5"
+    if "sonyliv" in cname or "sony liv" in cname:
+        return "sonyliv"
+    if "mx player" in cname or "mxplayer" in cname:
+        return "mxplayer"
+    return None
+
+def _is_valid_ott_url(platform: str, url: str) -> bool:
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    allowed = _OTT_ALLOWED_DOMAINS.get(platform, ())
+    if not allowed:
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in allowed)
+
+def resolve_direct_ott_link(title: str, platform: Optional[str] = None) -> Dict[str, Any]:
+    clean_t = (title or "").strip()
+    if not clean_t:
+        return {"platform": platform, "direct_url": "", "source": "none", "error": ""}
+    pref_plat = resolve_platform_alias(platform) if platform else None
+    try:
+        import urllib.request as _urlreq
+
+        safe_q = clean_t.replace("\\", "").replace('"', "")
+        gql = (
+            f'query {{ popularTitles(country:"IN", first:1, filter:{{searchQuery:"{safe_q}"}}) '
+            '{ edges { node { offers(country:"IN", platform:WEB) { standardWebURL package { clearName } } } } } }'
+        )
+        req = _urlreq.Request(
+            "https://apis.justwatch.com/graphql",
+            data=json.dumps({"query": gql}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Accept-Language": "en-IN,en;q=0.9",
+                "Origin": "https://www.justwatch.com",
+                "Referer": "https://www.justwatch.com/",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            },
+        )
+        with _urlreq.urlopen(req, timeout=7) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw_body)
+        if data.get("errors"):
+            err_detail = f"JustWatch GraphQL errors: {data['errors']}"
+            event_bus.log("WARNING", "media_router", f"Direct OTT link resolver returned errors for '{clean_t}': {err_detail}")
+            return {"platform": pref_plat, "direct_url": "", "source": "none", "error": err_detail}
+        edges = (((data.get("data") or {}).get("popularTitles") or {}).get("edges")) or []
+        if edges:
+            offers = ((edges[0].get("node") or {}).get("offers")) or []
+            parsed_offers: List[Tuple[str, str]] = []
+            for offer in offers:
+                pkg = str(((offer.get("package") or {}).get("clearName")) or "")
+                url = str(offer.get("standardWebURL") or "").strip()
+                plat_key = _match_ott_platform_name(pkg)
+                if plat_key and _is_valid_ott_url(plat_key, url):
+                    parsed_offers.append((plat_key, url))
+            if pref_plat:
+                for plat_key, url in parsed_offers:
+                    if plat_key == pref_plat:
+                        return {"platform": plat_key, "direct_url": url, "source": "justwatch_in", "error": ""}
+            elif parsed_offers:
+                plat_key, url = parsed_offers[0]
+                return {"platform": plat_key, "direct_url": url, "source": "justwatch_in", "error": ""}
+        return {"platform": pref_plat, "direct_url": "", "source": "none", "error": ""}
+    except Exception as exc:
+        tb_tail = traceback.format_exc().strip()
+        err_msg = f"{type(exc).__name__}: {exc}"
+        event_bus.log("WARNING", "media_router", f"Direct OTT link resolver failed for '{clean_t}' ({err_msg})\n{tb_tail}")
+        return {"platform": pref_plat, "direct_url": "", "source": "none", "error": err_msg}
 
 def resolve_platform_for_request(
     title: str,
@@ -535,7 +673,7 @@ def resolve_platform_for_request(
         except Exception as exc:
             event_bus.log("WARNING", "media_router", f"India OTT lookup failed for '{title}'", exc)
 
-    return ("prime_video" if inferred == "movie" else "youtube"), "default_fallback"
+    return ("prime_video" if inferred in ("movie", "show", "series") else "youtube"), "default_fallback"
 
 def should_auto_dispatch_media(parsed: Optional[MediaRequest]) -> bool:
     if parsed is None:
@@ -544,9 +682,9 @@ def should_auto_dispatch_media(parsed: Optional[MediaRequest]) -> bool:
         return True
     if is_pronoun_reference(parsed.raw):
         return False
-    if parsed.media_kind in ("video", "artist_playlist", "playlist", "track") and bool(parsed.title):
+    if parsed.media_kind in ("video", "artist_playlist", "playlist", "track", "movie", "series") and bool(parsed.title):
         return True
-    if parsed.media_type in ("video", "music") and bool(parsed.title):
+    if parsed.media_type in ("video", "music", "movie", "show", "series") and bool(parsed.title):
         return True
     return False
 
@@ -572,16 +710,20 @@ def open_media(
     auto_play: bool = False,
     dry_run: bool = False,
     check_app: bool = True,
+    browser: Optional[str] = None,
     lookup_fn: Optional[Callable[[str], Optional[str]]] = None,
     speak_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     clean_title = (title or "").strip()
+    display_title = _normalize_title_case(clean_title)
     eff_kind = media_kind
     if not eff_kind:
         if media_type == "music":
             eff_kind = "artist_playlist" if clean_title.lower() in _KNOWN_ARTISTS else "track"
         elif media_type == "video":
             eff_kind = "video"
+        elif media_type in ("series", "show"):
+            eff_kind = "series"
         elif media_type == "movie":
             eff_kind = "movie"
     canon_platform, reason = resolve_platform_for_request(
@@ -590,30 +732,54 @@ def open_media(
         media_type=media_type or ("music" if eff_kind in ("playlist", "artist_playlist", "track") else None),
         lookup_fn=lookup_fn,
     )
+    direct_url = ""
+    direct_source = "none"
+    direct_error = ""
+    should_resolve_direct = (
+        bool(clean_title)
+        and (not dry_run or media_type in ("movie", "series", "show") or eff_kind in ("movie", "series"))
+        and canon_platform in OTT_PLATFORMS
+        and media_type not in ("music", "video")
+        and eff_kind not in ("music", "track", "playlist", "artist_playlist", "video")
+    )
+    if should_resolve_direct and not dry_run:
+        dl = resolve_direct_ott_link(clean_title, platform=canon_platform if platform else None)
+        if dl.get("error"):
+            direct_error = str(dl["error"])
+        if dl.get("direct_url"):
+            direct_url = str(dl["direct_url"])
+            direct_source = str(dl.get("source") or "direct_link")
+        if not platform and dl.get("platform") in PLATFORM_REGISTRY:
+            canon_platform = str(dl["platform"])
+            reason = "direct_link_resolver"
+
     info = PLATFORM_REGISTRY[canon_platform]
     display_name = info["display_name"]
     search_query_for_url = clean_title
     if canon_platform == "spotify" and eff_kind in ("playlist", "artist_playlist") and clean_title and "playlist" not in clean_title.lower():
         search_query_for_url = f"{clean_title} playlist"
-    url = build_platform_url(canon_platform, search_query_for_url, media_type=media_type)
+    search_url = build_platform_url(canon_platform, search_query_for_url, media_type=media_type)
     if canon_platform == "youtube" and sort_by_date and clean_title:
-        url = f"{url}&sp=CAI%3D"
+        search_url = f"{search_url}&sp=CAI%3D"
+    url = direct_url or search_url
+    if direct_url:
+        event_bus.log("INFO", "media_router", f"Resolved direct link for '{display_title}' on {display_name} ({direct_source}): {direct_url}")
 
     app_check: Optional[Dict[str, Any]] = None
-    if check_app and canon_platform in ("prime_video", "netflix", "jiohotstar"):
+    if check_app and canon_platform in ("prime_video", "netflix", "jiohotstar", "jiocinema"):
         try:
             app_check = media_controller.check_platform_installed(canon_platform)
         except Exception as exc:
             event_bus.log("INFO", "media_router", f"Local app check fallback for {canon_platform}: {exc}")
             app_check = {"installed": False, "display_name": display_name, "method": "error"}
 
-    if clean_title:
+    if display_title:
         if canon_platform == "spotify" and eff_kind in ("playlist", "artist_playlist"):
-            announcement = f"Opening {clean_title} playlist on {display_name}."
+            announcement = f"Opening {display_title} playlist on {display_name}."
         elif canon_platform == "youtube" and sort_by_date:
-            announcement = f"Opening the latest video for {clean_title} on YouTube."
+            announcement = f"Opening the latest video for {display_title} on YouTube."
         else:
-            announcement = f"Opening {clean_title} on {display_name}."
+            announcement = f"Opening {display_title} on {display_name}."
     elif media_type == "movie":
         announcement = f"Opening {display_name} movies, Boss."
     else:
@@ -621,7 +787,7 @@ def open_media(
 
     result: Dict[str, Any] = {
         "ok": True,
-        "title": clean_title,
+        "title": display_title,
         "platform": canon_platform,
         "platform_name": display_name,
         "reason": reason,
@@ -629,6 +795,10 @@ def open_media(
         "media_kind": eff_kind or "unknown",
         "sort_by_date": sort_by_date,
         "url": url,
+        "direct_url": direct_url,
+        "direct_url_source": direct_source,
+        "direct_url_error": direct_error,
+        "search_url": search_url,
         "announcement": announcement,
         "app_installed": app_check.get("installed") if app_check is not None else None,
         "launch_method": "dry_run" if dry_run else "browser",
@@ -636,23 +806,43 @@ def open_media(
 
     if app_check is not None and not app_check.get("installed"):
         app_label = app_check.get("display_name") or display_name
-        if clean_title:
-            fallback_msg = f"Boss, {app_label} app isn't installed on your laptop, so I opened {clean_title} on {app_label} in your browser."
+        if display_title:
+            fallback_msg = f"Boss, {app_label} app isn't installed on your laptop, so I opened {display_title} on {app_label} in your browser."
+            if direct_error and not direct_url:
+                fallback_msg += f" (Direct title link lookup failed: {direct_error}; used search URL fallback.)"
         else:
             fallback_msg = f"Boss, {app_label} app isn't installed on your laptop, so I opened it in your browser."
         opened_ok = True
+        open_res: Dict[str, Any] = {}
+        steps: List[str] = ["native_app_not_installed"]
         if not dry_run:
-            try:
-                opened_ok = bool(webbrowser.open(url))
-            except Exception as exc:
-                opened_ok = False
-                event_bus.log("ERROR", "media_router", f"Browser fallback failed for {url}", exc)
-                fallback_msg = f"Boss, {app_label} app isn't installed and opening the browser failed: {exc}"
+            open_res = pc_controller.open_url(url, browser=browser)
+            opened_ok = bool(open_res.get("ok"))
+            if not opened_ok:
+                err_txt = open_res.get("error") or open_res.get("message") or "unknown browser error"
+                steps.append(f"browser_open_failed:{err_txt}")
+                event_bus.log("ERROR", "media_router", f"Browser fallback failed for {url}: {err_txt}")
+                fallback_msg = f"Boss, {app_label} app isn't installed and opening the browser failed: {err_txt}"
+            else:
+                steps.append(f"browser_search_opened:{url}")
+                focus_res = media_controller.focus_browser_window(browser=browser, timeout_s=4.0)
+                steps.append(focus_res.get("step", "browser_focus_attempted"))
+                if browser and open_res.get("browser") and open_res.get("browser") != "default":
+                    b_name = open_res["browser"]
+                    fallback_msg = (
+                        f"Boss, {app_label} app isn't installed on your laptop, so I opened {display_title} on {app_label} in {b_name}."
+                        if display_title
+                        else f"Boss, {app_label} app isn't installed on your laptop, so I opened it in {b_name}."
+                    )
+                event_bus.log("INFO", "media_router", f"{app_label} fallback steps for '{display_title}': {steps}")
         result.update(
             {
                 "ok": opened_ok,
                 "installed": False,
                 "browser_fallback_url": url,
+                "browser": open_res.get("browser") if open_res else browser,
+                "automation_steps": steps,
+                "fallback_used": True,
                 "announcement": fallback_msg,
                 "message": fallback_msg,
                 "launch_method": "browser_fallback" if opened_ok else "error",
@@ -697,14 +887,21 @@ def open_media(
                 return result
             except Exception as exc:
                 event_bus.log("ERROR", "media_router", f"YouTube dispatch failed for '{clean_title}'; opening search URL", exc)
-                webbrowser.open(url)
-                result["ok"] = True
+                fb = pc_controller.open_url(url, browser=browser)
+                fb_ok = bool(fb.get("ok"))
+                result["ok"] = fb_ok
                 result["url"] = url
-                result["launch_method"] = "browser_search_fallback"
-                result["message"] = f"Opened YouTube search for {clean_title}."
+                result["launch_method"] = "browser_search_fallback" if fb_ok else "error"
+                result["message"] = f"Opened YouTube search for {clean_title}." if fb_ok else (fb.get("message") or f"Failed to open YouTube search for {clean_title}.")
+                if not fb_ok:
+                    result["announcement"] = result["message"]
                 return result
-        webbrowser.open(url)
-        result["message"] = announcement
+        fb = pc_controller.open_url(url, browser=browser)
+        result["ok"] = bool(fb.get("ok"))
+        result["launch_method"] = fb.get("method", "browser") if result["ok"] else "error"
+        result["message"] = announcement if result["ok"] else (fb.get("message") or f"Failed to open {display_name}.")
+        if not result["ok"]:
+            result["announcement"] = result["message"]
         return result
 
     if canon_platform == "spotify":
@@ -714,6 +911,9 @@ def open_media(
             if sp_res.get("ok"):
                 result["launch_method"] = sp_res.get("mode", "spotify")
                 result["url"] = sp_res.get("web_url") or sp_res.get("uri") or url
+                result["automation_steps"] = sp_res.get("automation_steps", [])
+                result["fallback_used"] = bool(sp_res.get("fallback_used"))
+                result["autoplay_triggered"] = sp_res.get("autoplay_triggered")
                 result["message"] = sp_res.get("message", announcement)
                 return result
             if reason == "inferred_music":
@@ -723,13 +923,18 @@ def open_media(
                 result["reason"] = "spotify_fallback_to_youtube"
                 result["ok"] = bool(yt_res.get("ok"))
                 result["url"] = (yt_res.get("top") or {}).get("url") or yt_res.get("url") or url
-                result["message"] = f"Spotify unavailable; playing '{clean_title}' on YouTube instead."
+                result["message"] = f"Spotify unavailable; playing '{clean_title}' on YouTube instead." if result["ok"] else (yt_res.get("message") or "Spotify and YouTube fallback both failed.")
+                if not result["ok"]:
+                    result["announcement"] = result["message"]
                 return result
-            webbrowser.open(url)
-            result["message"] = announcement
+            fb = pc_controller.open_url(url, browser=browser)
+            result["ok"] = bool(fb.get("ok"))
+            result["message"] = announcement if result["ok"] else (fb.get("message") or f"Failed to open {display_name}.")
+            if not result["ok"]:
+                result["announcement"] = result["message"]
             return result
         app_uri = info.get("app_uri")
-        if app_uri and sys.platform == "win32":
+        if app_uri and sys.platform == "win32" and not browser:
             try:
                 os.startfile(app_uri)
                 result["launch_method"] = "app_uri"
@@ -737,24 +942,46 @@ def open_media(
                 return result
             except Exception:
                 pass
-        webbrowser.open(url)
-        result["message"] = announcement
+        fb = pc_controller.open_url(url, browser=browser)
+        result["ok"] = bool(fb.get("ok"))
+        result["message"] = announcement if result["ok"] else (fb.get("message") or f"Failed to open {display_name}.")
+        if not result["ok"]:
+            result["announcement"] = result["message"]
         return result
 
     if app_check is not None and app_check.get("installed"):
-        app_launch = media_controller.launch_installed_app(canon_platform, title=clean_title)
+        app_launch = media_controller.launch_installed_app(
+            canon_platform,
+            title=clean_title,
+            browser_search_url="",
+            browser=None,
+            direct_url=direct_url,
+        )
+        result["installed"] = True
+        result["app_id"] = app_launch.get("app_id", app_check.get("app_id", ""))
+        result["target"] = app_launch.get("target", app_check.get("target", ""))
+        result["app_method"] = app_launch.get("method", "app")
+        result["automation_steps"] = app_launch.get("automation_steps", [])
+        result["fallback_used"] = False
+        if app_launch.get("deep_link"):
+            result["deep_link"] = app_launch["deep_link"]
         if app_launch.get("ok"):
-            result["installed"] = True
-            result["launch_method"] = "native_app"
-            result["app_id"] = app_launch.get("app_id", "")
-            result["target"] = app_launch.get("target", "")
-            result["app_method"] = app_launch.get("method", "app")
+            result["launch_method"] = str(app_launch.get("method") or "native_app")
+            result["manual_search_needed"] = bool(app_launch.get("manual_search_needed"))
             result["message"] = app_launch.get("message") or announcement
+            if app_launch.get("manual_search_needed"):
+                result["announcement"] = result["message"]
             return result
-        event_bus.log("WARNING", "media_router", f"Native launch failed for {display_name}: {app_launch.get('error')}")
+        err_msg = f"Boss, {display_name} is installed, but launching the app failed: {app_launch.get('error', 'unknown error')}. I did not open the browser."
+        event_bus.log("ERROR", "media_router", err_msg)
+        result["ok"] = False
+        result["launch_method"] = "native_app_error"
+        result["announcement"] = err_msg
+        result["message"] = err_msg
+        return result
 
     launched = False
-    if not clean_title and info.get("app_uri") and sys.platform == "win32":
+    if not clean_title and info.get("app_uri") and sys.platform == "win32" and not browser:
         try:
             os.startfile(info["app_uri"])
             result["launch_method"] = "app_uri"
@@ -763,8 +990,15 @@ def open_media(
             event_bus.log("WARNING", "media_router", f"App URI launch failed for {display_name}; using browser", exc)
 
     if not launched:
-        webbrowser.open(url)
-        result["launch_method"] = "browser"
+        fb = pc_controller.open_url(url, browser=browser)
+        launched = bool(fb.get("ok"))
+        result["launch_method"] = fb.get("method", "browser") if launched else "error"
+        if not launched:
+            err_msg = fb.get("message") or f"Failed to open {display_name}."
+            result["ok"] = False
+            result["announcement"] = err_msg
+            result["message"] = err_msg
+            return result
 
     if auto_play and clean_title:
         result["autoplay_sent"] = _maybe_best_effort_autoplay(canon_platform)
@@ -865,7 +1099,13 @@ def main() -> None:
         parsed = parse_media_request(args.query)
         print("Parsed:", json.dumps(parsed.to_dict() if parsed else None, indent=2))
         if parsed:
-            res = open_media(parsed.title, platform=parsed.platform, media_type=parsed.media_type, dry_run=not args.launch)
+            res = open_media(
+                parsed.title,
+                platform=parsed.platform,
+                media_type=parsed.media_type,
+                media_kind=parsed.media_kind,
+                dry_run=not args.launch,
+            )
             print("Dispatch:", json.dumps(res, indent=2))
         return
 

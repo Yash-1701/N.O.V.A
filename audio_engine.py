@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import queue
 import re
@@ -41,15 +42,18 @@ try:
 except Exception:
     pyttsx3 = None
 
-DEFAULT_TTS_VOICE = os.getenv("NOVA_TTS_VOICE", "en-IN-NeerjaNeural")
+TTS_VOICE = os.getenv("NOVA_TTS_VOICE", "en-US-AvaNeural")
+TTS_RATE = os.getenv("NOVA_TTS_RATE", "+4%")
+TTS_PITCH = os.getenv("NOVA_TTS_PITCH", "+0Hz")
+DEFAULT_TTS_VOICE = TTS_VOICE
 AUDIO_TEMP_DIR = Path(tempfile.gettempdir()) / "nova_audio"
 
 LANGUAGE_PROFILES: Dict[str, Dict[str, Any]] = {
     "english": {
         "code": "en",
         "label": "English / Hinglish",
-        "voice": "en-IN-NeerjaNeural",
-        "alt_voice": "en-US-AndrewNeural",
+        "voice": TTS_VOICE,
+        "alt_voice": "en-US-AriaNeural",
         "stt_locales": ("en-IN", "hi-IN"),
         "native_script": False,
         "aliases": ("english", "hinglish", "en", "en-in", "indian english", "default"),
@@ -282,8 +286,14 @@ def transliterate_devanagari_to_roman(text: str) -> str:
     return " ".join(out_words)
 
 def _normalize_pronunciation(text: str) -> str:
-    out = re.sub(r"\bN\.?\s*O\.?\s*V\.?\s*A\.?(?=\s|$|[,.!?;:])", "Nova", text, flags=re.IGNORECASE)
+    out = re.sub(r"\btechno\s+gamerz\b", "Techno Gamers", text, flags=re.IGNORECASE)
+    out = re.sub(r"\bgamerz\b", "gamers", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bN\.?\s*O\.?\s*V\.?\s*A\.?(?=\s|$|[,.!?;:])", "Nova", out, flags=re.IGNORECASE)
     out = re.sub(r"\bNOVA\b", "Nova", out)
+    out = re.sub(r"\bOTT\b", "O T T", out)
+    out = re.sub(r"\bWi[\s-]?Fi\b", "WiFi", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bURLs?\b", lambda m: "U R Ls" if m.group(0).lower().endswith("s") else "U R L", out)
+    out = re.sub(r"\bAPIs?\b", lambda m: "A P Is" if m.group(0).lower().endswith("s") else "A P I", out)
     out = re.sub(r"\bA\.I\.(?=\s|$|[,.!?;:])", "AI", out)
     out = re.sub(r"\bP\.C\.(?=\s|$|[,.!?;:])", "PC", out)
     out = re.sub(r"\bU\.I\.(?=\s|$|[,.!?;:])", "UI", out)
@@ -301,19 +311,22 @@ def _normalize_units_and_numbers(text: str, lang_key: str) -> str:
         out = re.sub(r"(\d+)\s*(GB|MB|KB|TB|Hz|kHz|ms|fps|%)", r"\1 \2", out)
     return out
 
-def _clean_text_for_speech(text: str, lang_key: str = "english") -> str:
+def normalize_for_tts(text: str, lang_key: str = "english") -> str:
     if not text:
         return ""
     cleaned = re.sub(r"```[\s\S]*?```", " Code block sent to the code drawer. ", text)
     cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
-    cleaned = cleaned.replace("`", "").replace("**", "").replace("*", "").replace("#", "")
+    cleaned = cleaned.replace("`", "").replace("**", "").replace("*", "").replace("#", "").replace("_", " ")
     cleaned = re.sub(r"\|[-:\s]+\|", " ", cleaned)
     cleaned = cleaned.replace("|", ", ")
     cleaned = _normalize_units_and_numbers(cleaned, lang_key)
     cleaned = _normalize_pronunciation(cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+def _clean_text_for_speech(text: str, lang_key: str = "english") -> str:
+    return normalize_for_tts(text, lang_key=lang_key)
 
 class AudioEngine:
 
@@ -494,7 +507,7 @@ class AudioEngine:
         if edge_tts is None:
             raise RuntimeError("edge-tts package is not installed")
         target_voice = voice or self.voice
-        communicate = edge_tts.Communicate(text, target_voice)
+        communicate = edge_tts.Communicate(text, target_voice, rate=TTS_RATE, pitch=TTS_PITCH)
         await communicate.save(str(output_path))
 
     def _play_offline_fallback(self, text: str) -> None:
@@ -508,6 +521,46 @@ class AudioEngine:
             engine.runAndWait()
         except Exception as exc:
             event_bus.log("ERROR", "audio_engine", "Offline pyttsx3 playback failed", exc)
+
+    def _build_audio_envelope(self, path: Path, bin_ms: int = 50) -> Optional[List[float]]:
+        if pygame is None:
+            return None
+        try:
+            import numpy as _np
+
+            with self._mixer_lock:
+                init_info = pygame.mixer.get_init()
+            if not init_info:
+                return None
+            sample_rate, fmt, channels = init_info
+            snd = pygame.mixer.Sound(str(path))
+            raw = snd.get_raw()
+            if not raw:
+                return None
+            if abs(fmt) == 16:
+                arr = _np.frombuffer(raw, dtype=_np.int16).astype(_np.float32) / 32768.0
+            elif abs(fmt) == 32:
+                arr = _np.frombuffer(raw, dtype=_np.float32)
+            else:
+                return None
+            if channels > 1:
+                usable = (arr.size // channels) * channels
+                arr = arr[:usable].reshape(-1, channels).mean(axis=1)
+            step = max(1, int(sample_rate * (bin_ms / 1000.0)))
+            bins: List[float] = []
+            for start in range(0, arr.size, step):
+                chunk = arr[start : start + step]
+                if chunk.size == 0:
+                    continue
+                rms = float(_np.sqrt(_np.mean(chunk * chunk)))
+                bins.append(min(1.0, rms * 3.8))
+            peak = max(bins) if bins else 0.0
+            if peak > 0.05:
+                scale = 0.95 / peak
+                bins = [min(1.0, round(v * scale, 3)) for v in bins]
+            return bins if bins else None
+        except Exception:
+            return None
 
     def _speak_once(self, gen: int, text: str, save: bool = True) -> None:
         spoken = _clean_text_for_speech(text, lang_key=self.active_language)
@@ -542,18 +595,33 @@ class AudioEngine:
                 if self._is_cancelled(gen):
                     return
 
+                envelope = self._build_audio_envelope(tmp_path, bin_ms=50)
                 with self._mixer_lock:
                     pygame.mixer.music.play()
 
                 clock = pygame.time.Clock()
+                last_level_emit = 0.0
+                play_t0 = time.monotonic()
                 while not self._is_cancelled(gen):
                     if self._paused_event.is_set():
+                        event_bus.emit_audio_level("tts", 0.0)
                         clock.tick(20)
                         continue
                     with self._mixer_lock:
                         busy = pygame.mixer.get_init() and pygame.mixer.music.get_busy()
+                        pos_ms = pygame.mixer.music.get_pos() if busy else -1
                     if not busy:
                         break
+                    now_m = time.monotonic()
+                    if now_m - last_level_emit >= 0.055:
+                        last_level_emit = now_m
+                        if envelope and pos_ms >= 0:
+                            idx = min(len(envelope) - 1, pos_ms // 50)
+                            lvl = envelope[idx]
+                        else:
+                            t = now_m - play_t0
+                            lvl = 0.18 + 0.62 * abs(math.sin(t * 7.5)) * (0.6 + 0.4 * abs(math.sin(t * 2.9)))
+                        event_bus.emit_audio_level("tts", lvl)
                     if sys.platform == "win32":
                         try:
                             import ctypes
@@ -572,6 +640,7 @@ class AudioEngine:
             if not self._is_cancelled(gen):
                 self._play_offline_fallback(spoken)
         finally:
+            event_bus.emit_audio_level("tts", 0.0)
             self._safe_mixer_unload()
             self._safe_remove(tmp_path)
             self._current_file = None
@@ -621,6 +690,7 @@ class AudioEngine:
                         pygame.mixer.music.pause()
                 except Exception as exc:
                     event_bus.log("WARNING", "audio_engine", "mixer pause error", exc)
+        event_bus.emit_audio_level("tts", 0.0)
         event_bus.log("INFO", "audio_engine", "Speech paused for barge-in.")
         event_bus.set_state("listening", "Paused — listening...")
         return True
@@ -692,6 +762,7 @@ class AudioEngine:
                 self._offline_engine.stop()
             except Exception:
                 pass
+        event_bus.emit_audio_level("tts", 0.0)
         self._speaking_event.clear()
         if not silent:
             event_bus.log("INFO", "audio_engine", "Speech stopped by user.")

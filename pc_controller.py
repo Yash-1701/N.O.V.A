@@ -16,7 +16,7 @@ import uuid
 import webbrowser
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 import pyperclip
@@ -106,6 +106,129 @@ APP_ALIASES: Dict[str, Dict[str, Any]] = {
     "explorer": {"label": "File Explorer", "exes": (), "appx": "", "win_titles": ("file explorer",)},
     "terminal": {"label": "Windows Terminal", "exes": ("windowsterminal.exe", "wt.exe"), "appx": "WindowsTerminal", "win_titles": ("terminal",)},
 }
+
+COMMON_SITES: Dict[str, Tuple[str, str]] = {
+    "linkedin": ("LinkedIn", "https://www.linkedin.com"),
+    "youtube": ("YouTube", "https://www.youtube.com"),
+    "yt": ("YouTube", "https://www.youtube.com"),
+    "github": ("GitHub", "https://github.com"),
+    "gmail": ("Gmail", "https://mail.google.com"),
+    "mail": ("Gmail", "https://mail.google.com"),
+    "chatgpt": ("ChatGPT", "https://chatgpt.com"),
+    "google": ("Google", "https://www.google.com"),
+    "instagram": ("Instagram", "https://www.instagram.com"),
+    "insta": ("Instagram", "https://www.instagram.com"),
+    "twitter": ("X (Twitter)", "https://x.com"),
+    "x": ("X (Twitter)", "https://x.com"),
+    "reddit": ("Reddit", "https://www.reddit.com"),
+    "stackoverflow": ("Stack Overflow", "https://stackoverflow.com"),
+    "stack overflow": ("Stack Overflow", "https://stackoverflow.com"),
+    "amazon": ("Amazon", "https://www.amazon.in"),
+    "flipkart": ("Flipkart", "https://www.flipkart.com"),
+    "whatsapp web": ("WhatsApp Web", "https://web.whatsapp.com"),
+    "netflix": ("Netflix", "https://www.netflix.com"),
+    "prime video": ("Prime Video", "https://www.primevideo.com"),
+    "amazon prime": ("Prime Video", "https://www.primevideo.com"),
+    "hotstar": ("JioHotstar", "https://www.hotstar.com/in"),
+    "jiohotstar": ("JioHotstar", "https://www.hotstar.com/in"),
+    "jiocinema": ("JioCinema", "https://www.jiocinema.com"),
+    "spotify": ("Spotify Web", "https://open.spotify.com"),
+    "spotify web": ("Spotify Web", "https://open.spotify.com"),
+    "wikipedia": ("Wikipedia", "https://www.wikipedia.org"),
+    "notion": ("Notion", "https://www.notion.so"),
+    "drive": ("Google Drive", "https://drive.google.com"),
+    "google drive": ("Google Drive", "https://drive.google.com"),
+    "docs": ("Google Docs", "https://docs.google.com"),
+    "google docs": ("Google Docs", "https://docs.google.com"),
+}
+
+BROWSER_SPECS: Dict[str, Dict[str, Any]] = {
+    "chrome": {
+        "label": "Google Chrome",
+        "exes": ("chrome.exe", "google-chrome"),
+        "paths": (
+            r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+            r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+            r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+        ),
+    },
+    "edge": {
+        "label": "Microsoft Edge",
+        "exes": ("msedge.exe",),
+        "paths": (
+            r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+            r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+        ),
+    },
+    "brave": {
+        "label": "Brave",
+        "exes": ("brave.exe",),
+        "paths": (
+            r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ),
+    },
+    "firefox": {
+        "label": "Mozilla Firefox",
+        "exes": ("firefox.exe", "firefox"),
+        "paths": (
+            r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
+            r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe",
+        ),
+    },
+}
+
+_BROWSER_ALIASES: Dict[str, str] = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "edge": "edge",
+    "microsoft edge": "edge",
+    "msedge": "edge",
+    "brave": "brave",
+    "brave browser": "brave",
+    "firefox": "firefox",
+    "mozilla firefox": "firefox",
+}
+
+def _resolve_browser_exe(browser: str) -> Tuple[Optional[str], str]:
+    raw = re.sub(r"\s+", " ", (browser or "").strip().lower())
+    canon = _BROWSER_ALIASES.get(raw)
+    if not canon:
+        return None, browser.strip()
+    spec = BROWSER_SPECS[canon]
+    label = str(spec["label"])
+
+    for exe_name in spec["exes"]:
+        found = shutil.which(exe_name)
+        if found:
+            return found, label
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for exe_name in spec["exes"]:
+                if not exe_name.endswith(".exe"):
+                    continue
+                reg_sub = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+                for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    try:
+                        with winreg.OpenKey(hive, reg_sub) as k:
+                            val, _ = winreg.QueryValueEx(k, "")
+                            if val and Path(str(val)).is_file():
+                                return str(val), label
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+    for tpl in spec["paths"]:
+        expanded = os.path.expandvars(tpl)
+        if expanded and Path(expanded).is_file():
+            return expanded, label
+
+    return None, label
 
 FILE_TYPE_EXTS: Dict[str, Tuple[str, ...]] = {
     "pdf": (".pdf",),
@@ -1088,12 +1211,62 @@ class PCController:
         except Exception:
             return []
 
-    def open_url(self, url: str) -> Dict[str, Any]:
+    def open_url(self, url: str, browser: Optional[str] = None) -> Dict[str, Any]:
         clean = url.strip()
         if not clean.startswith(("http://", "https://", "spotify:")):
-            return {"ok": False, "error": "Only http://, https://, and spotify: URLs are allowed."}
-        webbrowser.open(clean)
-        return {"ok": True, "url": clean, "message": f"Opened {clean}."}
+            return {"ok": False, "error": "Only http://, https://, and spotify: URLs are allowed.", "message": f"Cannot open unsupported URL: {clean}"}
+        if browser and browser.strip():
+            exe, label = _resolve_browser_exe(browser)
+            if not exe:
+                msg = f"Could not find {label} installed on your laptop, Boss."
+                event_bus.log("WARNING", "pc_controller", msg)
+                return {"ok": False, "url": clean, "browser": label, "error": msg, "message": msg}
+            try:
+                subprocess.Popen(
+                    [exe, clean],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return {
+                    "ok": True,
+                    "url": clean,
+                    "browser": label,
+                    "executable": exe,
+                    "method": "browser_exe",
+                    "message": f"Opening {clean} in {label}.",
+                }
+            except Exception as exc:
+                event_bus.log("ERROR", "pc_controller", f"Failed launching {label} for '{clean}'", exc)
+                return {"ok": False, "url": clean, "browser": label, "error": str(exc), "message": f"Failed to open {label}: {exc}"}
+        try:
+            opened = bool(webbrowser.open(clean))
+            if not opened:
+                msg = f"Your system browser did not accept opening {clean}."
+                event_bus.log("WARNING", "pc_controller", msg)
+                return {"ok": False, "url": clean, "method": "default_browser", "error": msg, "message": msg}
+            return {"ok": True, "url": clean, "browser": "default", "method": "default_browser", "message": f"Opening {clean}."}
+        except Exception as exc:
+            event_bus.log("ERROR", "pc_controller", f"webbrowser.open failed for '{clean}'", exc)
+            return {"ok": False, "url": clean, "error": str(exc), "message": f"Failed to open {clean}: {exc}"}
+
+    def open_site(self, site: str, browser: Optional[str] = None) -> Dict[str, Any]:
+        key = re.sub(r"\s+", " ", (site or "").strip().lower()).rstrip("./")
+        if key in COMMON_SITES:
+            display_name, url = COMMON_SITES[key]
+        elif re.match(r"^(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/.*)?$", key):
+            url = key if key.startswith(("http://", "https://")) else f"https://{key}"
+            display_name = key
+        else:
+            return {"ok": False, "error": f"Unknown site '{site}'.", "message": f"I don't recognize the site '{site}', Boss."}
+        res = self.open_url(url, browser=browser)
+        if res.get("ok"):
+            b_label = res.get("browser")
+            if b_label and b_label != "default":
+                res["message"] = f"Opening {display_name} on {b_label}."
+            else:
+                res["message"] = f"Opening {display_name}."
+            res["site"] = display_name
+        return res
 
     def take_screenshot(self, label: str = "nova") -> Dict[str, Any]:
         if pyautogui is None:

@@ -14,7 +14,7 @@ from agent_router import AgentRouter, is_exit_command
 from audio_engine import AudioEngine
 from media_router import parse_media_request, should_auto_dispatch_media
 from nova_events import event_bus
-from nova_server import launch_hud, run_smoke_tests
+from nova_server import get_time_of_day_greeting, launch_hud, run_smoke_tests
 from timer_reminder_engine import reminder_engine
 from wake_listener import WakeListener
 
@@ -56,8 +56,9 @@ def run_cli_mode(enable_wake: bool = True) -> None:
     reminder_engine.start()
     wake.start(enable_wake=enable_wake)
 
-    print("Nova v2 CLI Online. Say 'Nova' (or any greeting + 'Nova') or type below ('exit' to quit).")
-    audio.speak("Systems online. Standing by, Boss.", save=False)
+    greeting = get_time_of_day_greeting()
+    print(f"Nova v2 CLI Online. {greeting}")
+    audio.speak(greeting, save=False)
 
     try:
         while not stop_event.is_set():

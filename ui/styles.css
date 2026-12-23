@@ -204,24 +204,14 @@ html, body {
 
 .eq-bars span {
   width: 4px;
-  height: 8px;
+  height: 28px;
   border-radius: 2px;
-  background: rgba(255, 255, 255, 0.9);
-  transition: height 0.2s ease;
+  background: rgba(255, 255, 255, 0.92);
+  transform-origin: center;
+  transform: scaleY(0.3);
+  transition: transform 70ms linear;
+  will-change: transform;
 }
-
-body[data-state="speaking"] .eq-bars span,
-body[data-state="listening"] .eq-bars span {
-  animation: eq-bounce 0.65s ease-in-out infinite alternate;
-}
-body[data-state="speaking"] .eq-bars span:nth-child(2),
-body[data-state="listening"] .eq-bars span:nth-child(2) { animation-delay: 0.12s; }
-body[data-state="speaking"] .eq-bars span:nth-child(3),
-body[data-state="listening"] .eq-bars span:nth-child(3) { animation-delay: 0.24s; }
-body[data-state="speaking"] .eq-bars span:nth-child(4),
-body[data-state="listening"] .eq-bars span:nth-child(4) { animation-delay: 0.36s; }
-body[data-state="speaking"] .eq-bars span:nth-child(5),
-body[data-state="listening"] .eq-bars span:nth-child(5) { animation-delay: 0.18s; }
 
 body[data-state="thinking"] .orb-ring-outer { animation-duration: 4s; opacity: 0.8; }
 body[data-state="thinking"] .orb-ring-mid { animation-duration: 2.2s; }
@@ -233,13 +223,10 @@ body[data-state="error"] .orb-ring-inner { animation: pulse-ring 0.9s ease-in-ou
   0%, 100% { transform: scale(1); opacity: 0.85; }
   50% { transform: scale(1.08); opacity: 1; }
 }
-@keyframes eq-bounce {
-  from { height: 6px; }
-  to { height: 26px; }
-}
 
 @media (prefers-reduced-motion: reduce) {
-  .orb-ring, .eq-bars span { animation: none !important; }
+  .orb-ring { animation: none !important; }
+  .eq-bars span { transition: none !important; transform: scaleY(0.32) !important; }
 }
 
 .state-readout {
@@ -509,6 +496,10 @@ body[data-state="error"] .orb-ring-inner { animation: pulse-ring 0.9s ease-in-ou
 }
 .tool-chip.error { background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.5); color: #fecdd3; }
 .tool-chip.warn { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
+
+.error-banner[hidden] {
+  display: none;
+}
 
 .error-banner {
   display: flex;

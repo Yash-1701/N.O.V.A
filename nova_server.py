@@ -64,6 +64,17 @@ from wake_listener import WakeListener
 
 UI_DIR = BASE_DIR / "ui"
 
+def get_time_of_day_greeting(now: Optional[datetime.datetime] = None) -> str:
+    dt = now or datetime.datetime.now()
+    hour = dt.hour
+    if 5 <= hour <= 11:
+        return "Good morning, Boss. How is your day going?"
+    if 12 <= hour <= 16:
+        return "Good afternoon, Boss. How is your day going?"
+    if 17 <= hour <= 20:
+        return "Good evening, Boss. How is your day going?"
+    return "Hey Boss, burning the midnight oil? How is your day going?"
+
 class ChatRequest(BaseModel):
     text: str
     speak: bool = True
@@ -112,11 +123,36 @@ class NovaRuntime:
         self._cached_weather: str = "Syncing weather..."
         self._last_weather_fetch: float = 0.0
         self._started = False
+        self._greeting_lock = threading.Lock()
+        self._greeting_sent = False
 
         self._default_wake: bool = True
 
         reminder_engine.set_speech_callback(lambda msg: self.audio.speak(msg, save=False))
         event_bus.subscribe(self._on_bus_event)
+
+    def maybe_send_startup_greeting(self, speak: bool = True) -> Optional[Dict[str, Any]]:
+        with self._greeting_lock:
+            if self._greeting_sent:
+                return None
+            self._greeting_sent = True
+        greeting = get_time_of_day_greeting()
+        msg = event_bus.emit_message(
+            "assistant",
+            greeting,
+            spoken_text=greeting,
+            tools=[],
+            suggestions=["Give me my flash briefing", "Check system stats", "Play Karan Aujla"],
+            model="startup_greeting",
+            source="startup",
+        )
+        event_bus.log("INFO", "nova_server", f"Startup greeting dispatched (speak={speak}): {greeting}")
+        if speak:
+            try:
+                self.audio.speak(greeting, save=False, interrupt=False)
+            except Exception as exc:
+                event_bus.log("WARNING", "nova_server", "Startup greeting TTS failed", exc)
+        return msg
 
     def start_background(self, enable_wake: bool = True) -> None:
         if self._started:
@@ -530,6 +566,9 @@ async def websocket_endpoint(ws: WebSocket):
                 rt.audio.stop()
             elif mtype == "wake_mode":
                 rt.wake.set_wake_enabled(bool(msg.get("enabled", False)))
+            elif mtype == "hud_ready":
+                speak_pref = bool(msg.get("speak", True))
+                rt.maybe_send_startup_greeting(speak=speak_pref)
             elif mtype == "ping":
                 if not await _safe_ws_send_text(ws, json.dumps({"type": "pong"})):
                     break

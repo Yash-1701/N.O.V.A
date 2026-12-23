@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -222,7 +223,359 @@ class MediaController:
         self._app_cache[key] = (now, dict(res))
         return res
 
-    def launch_installed_app(self, platform: str, title: str = "") -> Dict[str, Any]:
+    def _force_foreground_hwnd(self, hwnd: int) -> bool:
+        if sys.platform != "win32" or not hwnd:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)
+            else:
+                user32.ShowWindow(hwnd, 5)
+            try:
+                user32.AllowSetForegroundWindow(-1)
+            except Exception:
+                pass
+            fg_hwnd = user32.GetForegroundWindow()
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+            tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+            attached_fg = False
+            attached_tgt = False
+            try:
+                if fg_tid and fg_tid != cur_tid:
+                    attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+                if tgt_tid and tgt_tid != cur_tid:
+                    attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+                user32.BringWindowToTop(hwnd)
+                res = bool(user32.SetForegroundWindow(hwnd))
+            finally:
+                if attached_fg:
+                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+                if attached_tgt:
+                    user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            time.sleep(0.15)
+            return bool(user32.GetForegroundWindow() == hwnd) or res
+        except Exception as exc:
+            event_bus.log("INFO", "media_controller", f"SetForegroundWindow fallback note: {exc}")
+            return False
+
+    def _foreground_window_title(self) -> str:
+        if sys.platform != "win32":
+            return ""
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            return buf.value.strip()
+        except Exception:
+            return ""
+
+    def _is_window_focused(self, title_keywords: Tuple[str, ...]) -> bool:
+        fg_title = self._foreground_window_title().lower()
+        return bool(fg_title) and any(kw in fg_title for kw in title_keywords)
+
+    def _window_class_name(self, hwnd: int) -> str:
+        if sys.platform != "win32" or not hwnd:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(128)
+            ctypes.windll.user32.GetClassNameW(hwnd, buf, 128)
+            return buf.value.strip()
+        except Exception:
+            return ""
+
+    def _wait_for_window(
+        self,
+        title_keywords: Tuple[str, ...],
+        timeout_s: float = 12.0,
+        poll_s: float = 0.35,
+    ) -> Tuple[Optional[Any], bool]:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                import pygetwindow as _gw
+
+                matches = []
+                for w in _gw.getAllWindows():
+                    wt = (w.title or "").strip().lower()
+                    if wt and any(kw in wt for kw in title_keywords):
+                        hwnd = int(getattr(w, "_hWnd", 0) or 0)
+                        cls = self._window_class_name(hwnd)
+                        prio = 0 if cls in ("ApplicationFrameWindow", "Chrome_WidgetWin_1") else 1
+                        matches.append((prio, w))
+                if matches:
+                    matches.sort(key=lambda pair: pair[0])
+                    win = matches[0][1]
+                    focused = False
+                    hwnd = getattr(win, "_hWnd", 0)
+                    if hwnd:
+                        focused = self._force_foreground_hwnd(int(hwnd))
+                    if not focused:
+                        try:
+                            if getattr(win, "isMinimized", False):
+                                win.restore()
+                            win.activate()
+                            time.sleep(0.25)
+                            focused = self._is_window_focused(title_keywords)
+                        except Exception:
+                            focused = False
+                    return win, focused
+            except Exception:
+                pass
+            time.sleep(poll_s)
+        return None, False
+
+    def focus_browser_window(self, browser: Optional[str] = None, timeout_s: float = 4.0) -> Dict[str, Any]:
+        b_low = (browser or "").strip().lower()
+        if "chrome" in b_low:
+            kws: Tuple[str, ...] = ("google chrome", "chrome")
+        elif "brave" in b_low:
+            kws = ("brave",)
+        elif "edge" in b_low:
+            kws = ("microsoft edge", "edge")
+        elif "firefox" in b_low:
+            kws = ("firefox",)
+        else:
+            kws = ("netflix", "prime video", "google chrome", "microsoft edge", "brave", "firefox", "chrome", "edge")
+        win, focused = self._wait_for_window(kws, timeout_s=timeout_s, poll_s=0.35)
+        if win is not None and focused:
+            step = f"browser_focused:{getattr(win, 'title', '')[:60]}"
+            event_bus.log("INFO", "media_controller", f"Browser focus step: {step}")
+            return {"ok": True, "focused": True, "title": getattr(win, "title", ""), "step": step}
+        if win is not None:
+            step = f"browser_found_not_focused:{getattr(win, 'title', '')[:60]}"
+            event_bus.log("WARNING", "media_controller", f"Browser focus step: {step}")
+            return {"ok": True, "focused": False, "title": getattr(win, "title", ""), "step": step}
+        step = "browser_window_not_detected"
+        event_bus.log("INFO", "media_controller", f"Browser focus step: {step}")
+        return {"ok": False, "focused": False, "title": "", "step": step}
+
+    def _retry_foreground_focus(
+        self,
+        win: Any,
+        keywords: Tuple[str, ...],
+        *,
+        wait_s: float = 0.65,
+    ) -> bool:
+        time.sleep(wait_s)
+        try:
+            hwnd = getattr(win, "_hWnd", 0)
+            if hwnd and self._force_foreground_hwnd(int(hwnd)):
+                return True
+        except Exception:
+            pass
+        try:
+            if getattr(win, "isMinimized", False):
+                win.restore()
+            win.activate()
+            time.sleep(0.25)
+            if self._is_window_focused(keywords):
+                return True
+        except Exception:
+            pass
+        re_win, re_focused = self._wait_for_window(keywords, timeout_s=2.5, poll_s=0.35)
+        return bool(re_win is not None and re_focused)
+
+    def _automate_ott_search_and_play(
+        self,
+        platform: str,
+        title: str,
+        *,
+        display_name: str,
+        fallback_url: str = "",
+        browser: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        kw_map: Dict[str, Tuple[str, ...]] = {
+            "prime_video": ("prime video", "amazon prime"),
+            "netflix": ("netflix",),
+            "jiohotstar": ("jiohotstar", "hotstar"),
+            "jiocinema": ("jiocinema",),
+        }
+        keywords = kw_map.get(platform, (display_name.lower(),))
+        steps: List[str] = ["native_app_launched"]
+
+        win, focused = self._wait_for_window(keywords, timeout_s=12.0, poll_s=0.35)
+        if win is None:
+            steps.append("window_not_found")
+            event_bus.log("WARNING", "media_controller", f"{display_name} window did not appear within 12s for '{title}'.")
+            return self._ott_native_manual_notice(display_name, title, steps, reason="app_window_not_found")
+
+        steps.append(f"window_found:{(getattr(win, 'title', '') or '')[:50]}")
+        if not focused:
+            steps.append("focus_retry_initial")
+            focused = self._retry_foreground_focus(win, keywords, wait_s=0.7)
+            steps.append("focus_retry_ok" if focused else "focus_retry_failed")
+        if not focused:
+            steps.append("foreground_focus_failed")
+            event_bus.log("WARNING", "media_controller", f"{display_name} window found but could not gain foreground focus after retry.")
+            return self._ott_native_manual_notice(display_name, title, steps, reason="focus_denied")
+
+        steps.append("foreground_focused")
+        time.sleep(2.2)
+
+        uia_ok = False
+        try:
+            import uiautomation as _auto
+
+            hwnd = getattr(win, "_hWnd", 0)
+            root = _auto.ControlFromHandle(int(hwnd)) if hwnd else _auto.GetForegroundControl()
+            search_ctrl = root.EditControl(searchDepth=10, RegexName="(?i)search")
+            if not search_ctrl.Exists(1.0, 0.2):
+                btn = root.ButtonControl(searchDepth=10, RegexName="(?i)search")
+                if btn.Exists(1.0, 0.2):
+                    btn.Click(simulateMove=False)
+                    steps.append("uia_clicked_search_button")
+                    time.sleep(0.5)
+                    search_ctrl = root.EditControl(searchDepth=10, RegexName="(?i)search")
+            if search_ctrl.Exists(1.0, 0.2):
+                search_ctrl.Click(simulateMove=False)
+                search_ctrl.SendKeys("{Ctrl}a")
+                search_ctrl.SendKeys(title + "{Enter}")
+                steps.append("uia_typed_search_and_enter")
+                uia_ok = True
+        except Exception:
+            uia_ok = False
+
+        if not uia_ok:
+            try:
+                import pyautogui as _pg
+                import pyperclip as _clip
+
+                if not self._is_window_focused(keywords):
+                    steps.append("focus_retry_before_search")
+                    if self._retry_foreground_focus(win, keywords, wait_s=0.5):
+                        steps.append("focus_retry_ok")
+                    else:
+                        steps.append("focus_lost_before_search")
+                        return self._ott_native_manual_notice(display_name, title, steps, reason="focus_lost")
+
+                _clip.copy(title)
+                if platform == "prime_video":
+                    _pg.hotkey("ctrl", "f")
+                    steps.append("sent_ctrl_f")
+                    time.sleep(0.45)
+                else:
+                    _pg.press("/")
+                    steps.append("sent_slash_search")
+                    time.sleep(0.45)
+
+                if not self._is_window_focused(keywords):
+                    steps.append("focus_retry_during_search")
+                    if self._retry_foreground_focus(win, keywords, wait_s=0.5):
+                        steps.append("focus_retry_ok")
+                    else:
+                        steps.append("focus_lost_during_search")
+                        return self._ott_native_manual_notice(display_name, title, steps, reason="focus_lost")
+
+                _pg.hotkey("ctrl", "a")
+                _pg.hotkey("ctrl", "v")
+                time.sleep(0.25)
+                _pg.press("enter")
+                steps.append("pasted_title_and_enter")
+            except Exception as exc:
+                steps.append(f"keyboard_search_failed:{type(exc).__name__}")
+                event_bus.log("WARNING", "media_controller", f"{display_name} keyboard automation failed for '{title}'", exc)
+                return self._ott_native_manual_notice(display_name, title, steps, reason="automation_error")
+
+        event_bus.log("INFO", "media_controller", f"{display_name} automation steps for '{title}': {steps}")
+        if uia_ok:
+            return {
+                "ok": True,
+                "automation_steps": steps,
+                "fallback_used": False,
+                "manual_search_needed": False,
+                "message": f"Opened {display_name} app and searched for '{title}'.",
+            }
+        return {
+            "ok": True,
+            "automation_steps": steps,
+            "fallback_used": False,
+            "manual_search_needed": False,
+            "message": f"Opened {display_name} app and sent search for '{title}'. Results are left open inside the app.",
+        }
+
+    def _ott_native_manual_notice(
+        self,
+        display_name: str,
+        title: str,
+        steps: List[str],
+        reason: str,
+    ) -> Dict[str, Any]:
+        short_name = "Prime Video" if "prime" in display_name.lower() else display_name
+        msg = (
+            f"Boss, {short_name} is open, but I couldn't complete the in-app search automatically—"
+            f"please search '{title}' inside the app."
+        )
+        event_bus.log("WARNING", "media_controller", f"{short_name} native search incomplete ({reason}): {steps}")
+        return {
+            "ok": True,
+            "automation_steps": steps,
+            "fallback_used": False,
+            "manual_search_needed": True,
+            "reason": reason,
+            "message": msg,
+        }
+
+    def _has_uri_protocol(self, proto: str) -> bool:
+        if sys.platform != "win32" or not proto:
+            return False
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, proto) as k:
+                winreg.QueryValueEx(k, "URL Protocol")
+                return True
+        except OSError:
+            return False
+        except Exception:
+            return False
+
+    def _build_native_deep_link(self, platform: str, direct_url: str, title: str = "") -> Optional[str]:
+        if not direct_url:
+            return None
+        try:
+            parsed = urllib.parse.urlparse(direct_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+        except Exception:
+            return None
+
+        if platform == "prime_video":
+            gti = (qs.get("gti") or [""])[0].strip()
+            for proto in ("primevideo", "aiv"):
+                if self._has_uri_protocol(proto):
+                    if gti:
+                        return f"{proto}://detail?gti={urllib.parse.quote(gti)}"
+                    return f"{proto}://search?phrase={urllib.parse.quote(title.strip())}" if title.strip() else None
+        elif platform == "netflix":
+            if self._has_uri_protocol("netflix"):
+                m = re.search(r"/title/(\d+)", parsed.path)
+                if m:
+                    return f"netflix://title/{m.group(1)}"
+        elif platform == "jiohotstar":
+            for proto in ("jiohotstar", "hotstar"):
+                if self._has_uri_protocol(proto) and parsed.path:
+                    return f"{proto}://{parsed.path.lstrip('/')}"
+        elif platform in ("jiocinema", "zee5", "sonyliv"):
+            if self._has_uri_protocol(platform) and parsed.path:
+                return f"{platform}://{parsed.path.lstrip('/')}"
+        return None
+
+    def launch_installed_app(
+        self,
+        platform: str,
+        title: str = "",
+        browser_search_url: str = "",
+        browser: Optional[str] = None,
+        direct_url: str = "",
+    ) -> Dict[str, Any]:
         info = self.check_platform_installed(platform)
         if not info.get("installed"):
             return {"ok": False, "installed": False, "display_name": info.get("display_name", platform)}
@@ -230,6 +583,28 @@ class MediaController:
         target = info.get("target", "")
         app_id = info.get("app_id", "")
         display_name = info.get("display_name", platform)
+
+        if direct_url and sys.platform == "win32":
+            deep_link = self._build_native_deep_link(platform, direct_url, title=title)
+            if deep_link:
+                try:
+                    os.startfile(deep_link)
+                    event_bus.log("INFO", "media_controller", f"Launched {display_name} via protocol deep link: {deep_link}")
+                    return {
+                        "ok": True,
+                        "installed": True,
+                        "method": "protocol_deep_link",
+                        "deep_link": deep_link,
+                        "app_id": app_id,
+                        "target": target,
+                        "automation_steps": [f"protocol_deep_link:{deep_link}"],
+                        "fallback_used": False,
+                        "manual_search_needed": False,
+                        "message": f"Opened '{title.strip() or display_name}' directly in the installed {display_name} app.",
+                    }
+                except Exception as exc:
+                    event_bus.log("WARNING", "media_controller", f"Protocol deep link failed for {display_name}; falling back to AppsFolder launch", exc)
+
         try:
             launched = False
             if method == "start_apps" and app_id:
@@ -246,6 +621,25 @@ class MediaController:
                 os.startfile(target)
                 launched = True
             if launched:
+                if title.strip() and platform in ("prime_video", "netflix", "jiohotstar", "jiocinema"):
+                    auto = self._automate_ott_search_and_play(
+                        platform,
+                        title.strip(),
+                        display_name=display_name,
+                        fallback_url=browser_search_url,
+                        browser=browser,
+                    )
+                    return {
+                        "ok": bool(auto.get("ok", True)),
+                        "installed": True,
+                        "method": method,
+                        "app_id": app_id,
+                        "target": target,
+                        "automation_steps": auto.get("automation_steps", []),
+                        "fallback_used": False,
+                        "manual_search_needed": bool(auto.get("manual_search_needed")),
+                        "message": auto.get("message") or f"Launched installed {display_name} app ({target}) for '{title.strip()}'.",
+                    }
                 if title.strip():
                     return {
                         "ok": True,
@@ -253,6 +647,8 @@ class MediaController:
                         "method": method,
                         "app_id": app_id,
                         "target": target,
+                        "automation_steps": ["native_app_launched"],
+                        "fallback_used": False,
                         "message": f"Launched installed {display_name} app ({target}) for '{title.strip()}'.",
                     }
                 return {
@@ -261,6 +657,8 @@ class MediaController:
                     "method": method,
                     "app_id": app_id,
                     "target": target,
+                    "automation_steps": ["native_app_launched"],
+                    "fallback_used": False,
                     "message": f"Launched installed {display_name} app ({target}).",
                 }
         except Exception as exc:
@@ -430,22 +828,29 @@ class MediaController:
                                 }
                             if device_id:
                                 self._spotify_client.start_playback(device_id=device_id, context_uri=uri)
+                                event_bus.log("INFO", "media_controller", f"Spotify API started playlist '{name}' ({uri}) on device {device_id}.")
                                 return {
                                     "ok": True,
                                     "mode": "api_playlist",
                                     "media_kind": kind,
                                     "playlist": name,
                                     "uri": uri,
+                                    "automation_steps": ["spotify_api_search_playlist", "spotify_api_start_playback"],
+                                    "fallback_used": False,
                                     "message": f"Playing playlist {name} on Spotify.",
                                 }
                             self._launch_spotify_uri(uri)
+                            trig = self._trigger_spotify_desktop_playback(delay_s=2.0)
                             return {
                                 "ok": True,
                                 "mode": "api_playlist_uri",
                                 "media_kind": kind,
                                 "playlist": name,
                                 "uri": uri,
-                                "message": f"Opened playlist {name} in Spotify.",
+                                "automation_steps": ["spotify_api_search_playlist", "spotify_uri_launched", *trig["steps"]],
+                                "fallback_used": True,
+                                "autoplay_triggered": trig["triggered"],
+                                "message": f"Opened playlist {name} in Spotify" + (" and triggered playback." if trig["triggered"] else " (manual play may be needed—window not focused)."),
                             }
 
                     res = self._spotify_client.search(q=query.strip(), type="track", limit=3)
@@ -473,6 +878,7 @@ class MediaController:
                         }
                     if device_id:
                         self._spotify_client.start_playback(device_id=device_id, uris=[uri])
+                        event_bus.log("INFO", "media_controller", f"Spotify API started track '{name}' ({uri}) on device {device_id}.")
                         return {
                             "ok": True,
                             "mode": "api_track",
@@ -480,9 +886,12 @@ class MediaController:
                             "track": name,
                             "artists": artists,
                             "uri": uri,
+                            "automation_steps": ["spotify_api_search_track", "spotify_api_start_playback"],
+                            "fallback_used": False,
                             "message": f"Playing {name} by {artists} on Spotify.",
                         }
                     self._launch_spotify_uri(uri)
+                    trig = self._trigger_spotify_desktop_playback(delay_s=2.0)
                     return {
                         "ok": True,
                         "mode": "api_track_uri",
@@ -490,7 +899,10 @@ class MediaController:
                         "track": name,
                         "artists": artists,
                         "uri": uri,
-                        "message": f"Opened {name} by {artists} in Spotify desktop.",
+                        "automation_steps": ["spotify_api_search_track", "spotify_uri_launched", *trig["steps"]],
+                        "fallback_used": True,
+                        "autoplay_triggered": trig["triggered"],
+                        "message": f"Opened {name} by {artists} in Spotify desktop" + (" and triggered playback." if trig["triggered"] else " (manual play may be needed—window not focused)."),
                     }
             except Exception as exc:
                 event_bus.log(
@@ -527,24 +939,48 @@ class MediaController:
             encoded = urllib.parse.quote(search_term)
             uri = f"spotify:search:{encoded}"
             web_url = f"https://open.spotify.com/search/{encoded}"
+            steps: List[str] = []
             ok = self._launch_spotify_uri(uri)
+            if ok:
+                steps.append(f"spotify_uri_launched:{uri}")
+            else:
+                try:
+                    ok = bool(webbrowser.open(web_url))
+                    if ok:
+                        steps.append("spotify_browser_fallback_opened")
+                except Exception as exc:
+                    event_bus.log("ERROR", "media_controller", f"Spotify browser fallback failed for '{web_url}'", exc)
+                    ok = False
             if not ok:
-                webbrowser.open(web_url)
-                ok = True
-            triggered = False
+                steps.append("spotify_launch_failed")
+                return {
+                    "ok": False,
+                    "mode": "error",
+                    "media_kind": kind,
+                    "uri": uri,
+                    "web_url": web_url,
+                    "autoplay_triggered": False,
+                    "automation_steps": steps,
+                    "fallback_used": True,
+                    "message": f"Could not launch Spotify or your browser for '{search_term}'.",
+                }
+            trig: Dict[str, Any] = {"triggered": False, "steps": []}
             if ok and act == "play":
-                triggered = self._trigger_spotify_desktop_playback()
+                trig = self._trigger_spotify_desktop_playback(delay_s=2.0)
+                steps.extend(trig["steps"])
+            triggered = bool(trig["triggered"])
             label = "playlist" if want_playlist else "track"
             if triggered:
                 msg = (
-                    f"Opened Spotify desktop for {label} '{search_term}' and sent best-effort play trigger "
+                    f"Opened Spotify desktop for {label} '{search_term}' and sent playback trigger while focused "
                     "(configure SPOTIPY_* in .env for direct API autoplay)."
                 )
             else:
                 msg = (
-                    f"Opened Spotify {label} search for '{search_term}' "
-                    "(configure SPOTIPY_* in .env for direct API autoplay)."
+                    f"Opened Spotify {label} search for '{search_term}' without sending keys (Spotify window was not focused; "
+                    "configure SPOTIPY_* in .env for direct API autoplay)."
                 )
+            event_bus.log("INFO", "media_controller", f"Spotify fallback steps for '{search_term}': {steps}")
             return {
                 "ok": ok,
                 "mode": "fallback_uri_triggered" if triggered else "fallback_uri",
@@ -552,6 +988,8 @@ class MediaController:
                 "uri": uri,
                 "web_url": web_url,
                 "autoplay_triggered": triggered,
+                "automation_steps": steps,
+                "fallback_used": True,
                 "message": msg,
             }
 
@@ -571,33 +1009,48 @@ class MediaController:
 
         return {"ok": False, "mode": "fallback", "message": f"Unsupported Spotify action: {action}"}
 
-    def _trigger_spotify_desktop_playback(self, delay_s: float = 2.0) -> bool:
+    def _trigger_spotify_desktop_playback(self, delay_s: float = 2.0) -> Dict[str, Any]:
+        steps: List[str] = []
         try:
             time.sleep(delay_s)
-            try:
-                import pygetwindow as _gw
+            win, focused = self._wait_for_window(("spotify",), timeout_s=6.0, poll_s=0.35)
+            if win is None:
+                steps.append("spotify_window_not_found")
+                event_bus.log("WARNING", "media_controller", "Spotify window not found; skipped playback key trigger.")
+                return {"triggered": False, "steps": steps}
+            if not focused or not self._is_window_focused(("spotify",)):
+                steps.append("spotify_not_focused_skipped_keys")
+                event_bus.log("WARNING", "media_controller", "Spotify window did not gain foreground focus; skipped Enter/Space keys.")
+                return {"triggered": False, "steps": steps}
 
-                wins = [w for w in _gw.getAllWindows() if "spotify" in (w.title or "").lower()]
-                if wins:
-                    win = wins[0]
-                    if win.isMinimized:
-                        win.restore()
-                    win.activate()
-                    time.sleep(0.35)
-            except Exception:
-                pass
+            steps.append("spotify_focused")
+            sent_any = False
             try:
                 import pyautogui as _pg
 
-                _pg.press("enter")
-                time.sleep(0.4)
-            except Exception:
-                pass
-            _tap_vk(VK_MEDIA_PLAY_PAUSE)
-            return True
+                if self._is_window_focused(("spotify",)):
+                    _pg.press("enter")
+                    steps.append("sent_enter")
+                    sent_any = True
+                    time.sleep(0.45)
+                if self._is_window_focused(("spotify",)):
+                    _pg.press("space")
+                    steps.append("sent_space")
+                    sent_any = True
+                    time.sleep(0.25)
+            except Exception as exc:
+                steps.append(f"key_error:{type(exc).__name__}")
+                event_bus.log("INFO", "media_controller", f"Spotify pyautogui key send skipped: {exc}")
+
+            if self._is_window_focused(("spotify",)):
+                if _tap_vk(VK_MEDIA_PLAY_PAUSE):
+                    steps.append("sent_media_play_pause")
+                    sent_any = True
+            return {"triggered": sent_any, "steps": steps}
         except Exception as exc:
-            event_bus.log("INFO", "media_controller", f"Best-effort Spotify play trigger skipped: {exc}")
-            return False
+            steps.append(f"trigger_exception:{type(exc).__name__}")
+            event_bus.log("WARNING", "media_controller", f"Best-effort Spotify play trigger failed: {exc}")
+            return {"triggered": False, "steps": steps}
 
     def set_spotify_volume_local(self, level: int) -> Dict[str, Any]:
         from pc_controller import pc_controller
@@ -721,13 +1174,19 @@ class MediaController:
                 ("yt_dlp", self._youtube_search_ytdlp),
                 ("scrape", self._youtube_search_scrape),
             )
+        errors: List[str] = []
         for label, fn in order:
             try:
                 res = fn(q, max_results=max_results, sort_by_date=sort_by_date)
                 if res:
                     return res
             except Exception as exc:
-                event_bus.log("WARNING", "media_controller", f"YouTube search via {label} failed", exc)
+                tb_tail = traceback.format_exc().strip()
+                err_txt = f"{label}: {type(exc).__name__}: {exc}"
+                errors.append(err_txt)
+                event_bus.log("WARNING", "media_controller", f"YouTube search via {err_txt}\n{tb_tail}")
+        if errors:
+            event_bus.log("ERROR", "media_controller", f"All YouTube search backends failed for '{q}': {' | '.join(errors)}")
         return []
 
     def play_youtube(
@@ -741,14 +1200,23 @@ class MediaController:
         sp_suffix = "&sp=CAI%3D" if sort_by_date else ""
         if not results:
             fallback_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query.strip())}{sp_suffix}"
+            launched_ok = True
             if open_video:
-                webbrowser.open(fallback_url)
+                try:
+                    launched_ok = bool(webbrowser.open(fallback_url))
+                except Exception as exc:
+                    launched_ok = False
+                    event_bus.log("ERROR", "media_controller", f"YouTube fallback open failed for '{fallback_url}': {type(exc).__name__}: {exc}\n{traceback.format_exc().strip()}")
             return {
-                "ok": True,
+                "ok": launched_ok,
                 "url": fallback_url,
                 "sort_by_date": sort_by_date,
-                "launched_via": "browser_search_fallback",
-                "message": f"Opened YouTube search results for '{query}'.",
+                "launched_via": "browser_search_fallback" if launched_ok else "error",
+                "message": (
+                    f"Direct YouTube result lookup returned no match, so I opened YouTube search results for '{query}'."
+                    if launched_ok
+                    else f"Failed to open YouTube search for '{query}'."
+                ),
             }
 
         top = results[0]
@@ -761,8 +1229,23 @@ class MediaController:
                 except Exception as exc:
                     event_bus.log("WARNING", "media_controller", "mpv launch failed; falling back to browser", exc)
             if launched_via == "none":
-                webbrowser.open(top["url"])
-                launched_via = "browser"
+                try:
+                    if webbrowser.open(top["url"]):
+                        launched_via = "browser"
+                    else:
+                        launched_via = "error"
+                except Exception as exc:
+                    event_bus.log("ERROR", "media_controller", f"YouTube video open failed for '{top['url']}'", exc)
+                    launched_via = "error"
+
+        if open_video and launched_via == "error":
+            return {
+                "ok": False,
+                "top": top,
+                "results": results,
+                "launched_via": "error",
+                "message": f"Failed to open '{top['title']}' in your browser.",
+            }
 
         return {
             "ok": True,

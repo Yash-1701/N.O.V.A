@@ -35,7 +35,7 @@ from media_router import parse_media_request, resolve_platform_alias, should_aut
 from memory_manager import DB_NAME as MEMORY_DB_NAME
 from memory_manager import get_recent_memories, save_fact
 from nova_events import event_bus
-from pc_controller import pc_controller
+from pc_controller import COMMON_SITES, pc_controller
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
 from wake_listener import match_greeting_reply
@@ -70,13 +70,14 @@ EXT_TO_LANG = {
     ".txt": "text",
 }
 
+_env_model = os.getenv("GEMINI_MODEL", "").strip()
 DEFAULT_MODEL_CHAIN = [
     m
     for m in [
-        os.getenv("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
         "gemini-flash-latest",
+        _env_model if _env_model and _env_model.lower() != "gemini-helium" else "",
     ]
     if m
 ]
@@ -293,6 +294,7 @@ class AgentRouter:
         self._history_turns: Deque[Tuple[str, str]] = deque(maxlen=15)
         self._current_turn_tools: List[Dict[str, Any]] = []
         self._model_cooldowns: Dict[str, float] = {}
+        self._grounding_cooldown_until: float = 0.0
         self._tools = self._build_tools()
         self._init_client()
 
@@ -308,7 +310,7 @@ class AgentRouter:
         try:
             self.client = genai.Client(
                 api_key=self.api_key,
-                http_options=types.HttpOptions(timeout=25000),
+                http_options=types.HttpOptions(timeout=20000),
             )
         except Exception as exc:
             event_bus.log("ERROR", "agent_router", "Failed creating Gemini client", exc)
@@ -420,17 +422,19 @@ class AgentRouter:
             router._record_tool("start_skill_game", "ok", f"Started {game_name}")
             return intro
 
-        def open_media(title: str, platform: str = "", media_type: str = "", media_kind: str = "", sort_by_date: bool = False) -> str:
+        def open_media(title: str, platform: str = "", media_type: str = "", media_kind: str = "", sort_by_date: bool = False, browser: str = "") -> str:
             try:
                 plat_arg = platform.strip() or None
                 type_arg = media_type.strip() or None
                 kind_arg = media_kind.strip() or None
+                browser_arg = browser.strip() or None
                 res = route_open_media(
                     title=title,
                     platform=plat_arg,
                     media_type=type_arg,
                     media_kind=kind_arg,
                     sort_by_date=bool(sort_by_date),
+                    browser=browser_arg,
                     lookup_fn=router.lookup_india_ott_platform,
                 )
             except Exception as exc:
@@ -560,8 +564,8 @@ class AgentRouter:
             router._record_tool("pc_power_action", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
-        def web_open_url(url: str) -> str:
-            res = pc_controller.open_url(url)
+        def web_open_url(url: str, browser: str = "") -> str:
+            res = pc_controller.open_url(url, browser=browser.strip() or None)
             router._record_tool("web_open_url", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
@@ -792,13 +796,213 @@ class AgentRouter:
                     f"Model {model_name} failed; trying next fallback",
                     exc,
                 )
-                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED")):
+                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
                     self._model_cooldowns[model_name] = time.time() + 60.0
                 self._chat = None
                 continue
 
         self._model_cooldowns.clear()
         raise RuntimeError("All Gemini models failed: " + " | ".join(errors))
+
+    def _needs_live_grounding(self, text: str) -> bool:
+        low = f" {text.lower().strip()} "
+        if any(
+            re.search(pat, low)
+            for pat in (
+                r"\b(?:current|currently|latest|newest|today|today's|tonight|right now|recent|recently|live)\b",
+                r"\b(?:till\s+date|to\s+date|so\s+far|all[\s-]+time|as\s+of\s+now|as\s+of\s+today|up\s+to\s+now)\b",
+                r"\b(?:how\s+many\s+(?:goals|assists|wickets|runs|centuries|trophies|medals|titles|matches|points|wins|subscribers|followers))\b",
+                r"\b(?:goals?|assists?|wickets?|runs?|centuries|stats|statistics|career\s+(?:goals|stats|runs|wickets))\b",
+                r"\b(?:news|headline|headlines|score|scores|match|result|results|standings|points\s+table|price|prices|rate|rates|stock|crypto|weather)\b",
+                r"\b(?:champion|winner|won|elected|president|prime minister|pm|cm|ceo|cfo|cto|founder|owner|leader|record|ranking|rankings|rank|release|releases|released)\b",
+                r"\b(?:who is|who's|what is the|what's the|when is|when did|where is)\b.*\b(?:champion|president|pm|prime minister|ceo|score|price|rate|news|winner|title|release|date)\b",
+                r"\b(?:abhi|aaj|taza|taaza|nayi|naya|haal hi mein|kaun hai|kitna hai|kitne\s+(?:goal|goals|run|runs|wicket|wickets))\b",
+                r"\b202[4-9]\b",
+            )
+        ):
+            return True
+        return False
+
+    def _compact_search_query(self, query: str) -> str:
+        q = re.sub(r"[^\w\s'-]", " ", query.strip())
+        q = re.sub(
+            r"\b(?:how\s+many|has|have|had|did|does|do|is|are|was|were|been|the|a|an|till\s+date|to\s+date|so\s+far|right\s+now|currently|please|pls|tell\s+me|what|who|when|where|scored|score|made|in\s+total|total|career|abhi|aaj|batao|kitne|kitna|hai)\b",
+            " ",
+            q,
+            flags=re.IGNORECASE,
+        )
+        q = re.sub(r"\s+", " ", q).strip()
+        return q or query.strip()
+
+    def _fetch_live_web_context(self, query: str) -> List[str]:
+        import urllib.parse as _urlparse
+        import urllib.request as _urlreq
+        import xml.etree.ElementTree as _ET
+        from email.utils import parsedate_to_datetime as _parse_date
+        from html import unescape as _unescape
+
+        lines: List[str] = []
+        clean_q = query.strip()
+        if not clean_q:
+            return lines
+        compact_q = self._compact_search_query(clean_q)
+        cur_year = datetime.datetime.now().strftime("%Y")
+
+        if re.search(r"\b(?:goal|goals|assist|assists|wicket|wickets|run|runs|centuries|trophy|trophies|stats)\b", clean_q, re.I):
+            news_queries = [f"{compact_q} career stats {cur_year}", f"{compact_q} {cur_year}", clean_q]
+        else:
+            news_queries = [f"{compact_q} {cur_year}", clean_q]
+
+        seen_titles: set = set()
+        news_items: List[Tuple[float, str]] = []
+        for nq in news_queries:
+            try:
+                rss_url = (
+                    "https://news.google.com/rss/search?q="
+                    + _urlparse.quote_plus(nq)
+                    + "&hl=en-IN&gl=IN&ceid=IN:en"
+                )
+                req = _urlreq.Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
+                with _urlreq.urlopen(req, timeout=6) as resp:
+                    xml_bytes = resp.read()
+                root = _ET.fromstring(xml_bytes)
+                for item in root.findall(".//item")[:5]:
+                    t = str(item.findtext("title") or "").strip()
+                    if not t or t.lower() in seen_titles:
+                        continue
+                    seen_titles.add(t.lower())
+                    pd_raw = str(item.findtext("pubDate") or "").strip()
+                    ts = 0.0
+                    try:
+                        if pd_raw:
+                            ts = _parse_date(pd_raw).timestamp()
+                    except Exception:
+                        ts = 0.0
+                    pd_short = pd_raw[:16]
+                    news_items.append((ts, f"[News {pd_short}] {t}"))
+            except Exception as exc:
+                event_bus.log("INFO", "agent_router", f"Google News RSS lookup note: {exc}")
+
+        news_items.sort(key=lambda pair: pair[0], reverse=True)
+        for _, line in news_items[:6]:
+            lines.append(line)
+
+        for wq in dict.fromkeys((compact_q, clean_q)):
+            try:
+                wiki_url = (
+                    "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=2&srsearch="
+                    + _urlparse.quote_plus(wq)
+                )
+                req = _urlreq.Request(wiki_url, headers={"User-Agent": "NovaAssistant/2.0"})
+                with _urlreq.urlopen(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                for h in ((data.get("query") or {}).get("search") or [])[:2]:
+                    title = str(h.get("title") or "").strip()
+                    snip = re.sub(r"\s+", " ", _unescape(re.sub(r"<[^>]+>", "", str(h.get("snippet") or "")))).strip()
+                    entry = f"[Wikipedia: {title}] {snip}"
+                    if title and snip and entry not in lines:
+                        lines.append(entry)
+                if len(lines) >= 8:
+                    break
+            except Exception as exc:
+                event_bus.log("INFO", "agent_router", f"Wikipedia live lookup note: {exc}")
+
+        return lines[:8]
+
+    def _call_gemini_grounded(self, prompt: str) -> Tuple[str, str]:
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+
+        now_dt = datetime.datetime.now()
+        now_str = now_dt.strftime("%A, %B %d, %Y %I:%M %p")
+        stamp_str = now_dt.strftime("%Y-%m-%d %H:%M")
+        lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        sys_inst = (
+            f"{SYSTEM_INSTRUCTION}\n\n"
+            f"CURRENT CONTEXT:\n"
+            f"- Local Time: {now_str}\n"
+            f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Answer ONLY from up-to-date live web search results; do NOT reuse outdated pre-2026 memory counts."
+        )
+
+        if time.time() >= self._grounding_cooldown_until:
+            for model_name in MODEL_CHAIN:
+                if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                    continue
+                try:
+                    resp = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=sys_inst,
+                            tools=[{"google_search": {}}],
+                            temperature=0.2,
+                        ),
+                    )
+                    text = (resp.text or "").strip()
+                    if text:
+                        self._record_tool("google_search_grounding", "ok", f"Grounded via {model_name}")
+                        note = (
+                            f"\n\n*Freshness note: Grounded via Google Search (checked {stamp_str}). "
+                            "Events from the last few minutes may still be catching up.*"
+                        )
+                        return self._inject_freshness_note(text, note), f"{model_name}+search"
+                except Exception as exc:
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    event_bus.log("INFO", "agent_router", f"Google Search grounding via {model_name} unavailable; falling back ({err_str[:120]})")
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        self._grounding_cooldown_until = time.time() + 300.0
+                        break
+                    if any(tok in err_str for tok in ("503", "504", "UNAVAILABLE", "DEADLINE", "ReadTimeout", "Timeout")):
+                        self._model_cooldowns[model_name] = time.time() + 60.0
+                    continue
+
+        web_lines = self._fetch_live_web_context(prompt)
+        if web_lines:
+            self._record_tool("live_web_search", "ok", f"{len(web_lines)} live snippet(s) fetched")
+            context_block = "\n".join(f"- {ln}" for ln in web_lines)
+            grounded_prompt = (
+                f"Today's date is {now_str}.\n"
+                f"IMPORTANT: Answer using ONLY these LIVE web/RSS results (prioritizing the newest dates and ignoring any older cached numbers from memory). "
+                f"If any snippet includes a specific latest number, count, score, or price, cite that exact figure along with its date and source (noting any caveat such as unofficial/youth goals if mentioned).\n"
+                f"{context_block}\n\n"
+                f"User question: {prompt}"
+            )
+            for model_name in MODEL_CHAIN:
+                if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                    continue
+                try:
+                    resp = self.client.models.generate_content(
+                        model=model_name,
+                        contents=grounded_prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=sys_inst,
+                            temperature=0.2,
+                        ),
+                    )
+                    text = (resp.text or "").strip()
+                    if text:
+                        note = (
+                            f"\n\n*Freshness note: Based on the latest indexed web/RSS sources (checked {stamp_str}). "
+                            "Events from the last few minutes may still be catching up.*"
+                        )
+                        return self._inject_freshness_note(text, note), f"{model_name}+web_rss"
+                except Exception as exc:
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    event_bus.log("WARNING", "agent_router", f"Live web synthesis via {model_name} failed", exc)
+                    if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
+                        self._model_cooldowns[model_name] = time.time() + 60.0
+                    continue
+
+        return self._call_gemini_with_fallback(prompt)
+
+    def _inject_freshness_note(self, raw_text: str, note: str) -> str:
+        m = re.search(r"(?im)^SPOKEN:", raw_text)
+        if m:
+            head = raw_text[: m.start()].rstrip()
+            tail = raw_text[m.start() :]
+            return f"{head}{note}\n\n{tail}"
+        return f"{raw_text.rstrip()}{note}"
 
     def lookup_india_ott_platform(self, title: str) -> Optional[str]:
         if not title.strip():
@@ -999,7 +1203,37 @@ class AgentRouter:
                 res = {"ok": True, "message": f"[dry_run] find_and_open_file {fq} ({ft or 'any'})", "query": fq, "file_type": ft} if dry_run else pc_controller.find_and_open_file(fq, file_type=ft or None)
 
         if res is None:
-            m_open_app = re.match(r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?P<app>spotify|chrome|google\s+chrome|edge|microsoft\s+edge|brave|discord|whatsapp|vscode|vs\s+code|obs|notepad|calculator|calc|vlc|telegram|slack|steam|paint|explorer|terminal|task\s+manager|settings|prime\s+video|amazon\s+prime|netflix|jiohotstar|hotstar|jiocinema)(?:\s+app)?$", low)
+            m_site_browser = re.match(
+                r"^(?:please\s+)?(?:open|launch|go\s+to|visit|start)\s+(?:the\s+)?(?P<site>.+?)\s+(?:on|in|using|via)\s+(?P<browser>google\s+chrome|chrome|microsoft\s+edge|msedge|edge|brave\s+browser|brave|mozilla\s+firefox|firefox)$",
+                low,
+            )
+            if m_site_browser:
+                site_target = m_site_browser.group("site").strip()
+                browser_target = m_site_browser.group("browser").strip()
+                if site_target in COMMON_SITES or re.match(r"^(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/.*)?$", site_target):
+                    tool_name = "pc_open_site"
+                    res = (
+                        {"ok": True, "message": f"[dry_run] open {site_target} on {browser_target}", "site": site_target, "browser": browser_target}
+                        if dry_run
+                        else pc_controller.open_site(site_target, browser=browser_target)
+                    )
+
+        if res is None:
+            m_site = re.match(
+                r"^(?:please\s+)?(?:open|launch|go\s+to|visit|start)\s+(?:the\s+)?(?P<site>linkedin|youtube|yt|github|gmail|mail|chatgpt|google|instagram|insta|twitter|x|reddit|stackoverflow|stack\s+overflow|amazon|flipkart|whatsapp\s+web|wikipedia|notion|drive|google\s+drive|docs|google\s+docs|spotify\s+web|(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/.*)?)$",
+                low,
+            )
+            if m_site:
+                site_target = m_site.group("site").strip()
+                tool_name = "pc_open_site"
+                res = (
+                    {"ok": True, "message": f"[dry_run] open {site_target}", "site": site_target}
+                    if dry_run
+                    else pc_controller.open_site(site_target)
+                )
+
+        if res is None:
+            m_open_app = re.match(r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(?P<app>spotify|chrome|google\s+chrome|edge|microsoft\s+edge|brave|firefox|discord|whatsapp|vscode|vs\s+code|obs|notepad|calculator|calc|vlc|telegram|slack|steam|paint|explorer|terminal|task\s+manager|settings|prime\s+video|amazon\s+prime|netflix|jiohotstar|hotstar|jiocinema)(?:\s+app)?$", low)
             if m_open_app:
                 app_target = m_open_app.group("app").strip()
                 tool_name = "pc_open_app"
@@ -1054,7 +1288,18 @@ class AgentRouter:
         speak_reply: bool = True,
         dry_run: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        parsed = parse_media_request(text)
+        clean_text = text.strip()
+        req_browser: Optional[str] = None
+        m_br = re.match(
+            r"^(?P<head>.+?)\s+(?:on|in|using|via)\s+(?P<browser>google\s+chrome|chrome|microsoft\s+edge|msedge|edge|brave\s+browser|brave|mozilla\s+firefox|firefox)\s*[.!?]*$",
+            clean_text,
+            flags=re.IGNORECASE,
+        )
+        if m_br:
+            clean_text = m_br.group("head").strip()
+            req_browser = m_br.group("browser").strip()
+
+        parsed = parse_media_request(clean_text)
         if not should_auto_dispatch_media(parsed):
             return None
         assert parsed is not None
@@ -1066,6 +1311,7 @@ class AgentRouter:
             media_kind=parsed.media_kind,
             sort_by_date=parsed.sort_by_date,
             dry_run=dry_run,
+            browser=req_browser,
             lookup_fn=None if dry_run else self.lookup_india_ott_platform,
         )
         plat_name = res.get("platform_name", "the platform")
@@ -1074,9 +1320,9 @@ class AgentRouter:
         if res.get("installed") is False and res.get("browser_fallback_url"):
             full_markdown = (
                 f"{reply_base}\n\n"
-                f"Optional browser search: [Search {parsed.title} on {plat_name}]({res['browser_fallback_url']})"
+                f"Browser search opened: [Search {res.get('title') or parsed.title} on {plat_name}]({res['browser_fallback_url']})"
             )
-            suggestions = [f"Open {parsed.title} on {plat_name} in browser", f"Play {parsed.title} trailer on YouTube"]
+            suggestions = [f"Open {res.get('title') or parsed.title} on {plat_name} in browser", f"Play {res.get('title') or parsed.title} trailer on YouTube"]
         else:
             full_markdown = f"{reply_base}\n\n[Open on {plat_name}]({res['url']})" if res.get("url") else reply_base
             if res.get("platform") == "youtube":
@@ -1086,10 +1332,19 @@ class AgentRouter:
             else:
                 suggestions = ["Pause media", f"Search something else on {plat_name}", "Set a 2-hour movie timer"]
 
+        steps = res.get("automation_steps") or []
+        fb_tag = " [fallback]" if res.get("fallback_used") else ""
+        if steps:
+            event_bus.log(
+                "INFO",
+                "agent_router",
+                f"Media execution steps ({plat_name}{fb_tag}): {' -> '.join(str(s) for s in steps)}",
+            )
+
         action_entry = {
             "name": "open_media",
             "status": "ok" if res.get("ok") else "warn",
-            "summary": f"{plat_name}: {parsed.title or 'browse'} ({res.get('reason', '')})",
+            "summary": f"{plat_name}: {res.get('title') or parsed.title or 'browse'} ({res.get('launch_method', res.get('reason', ''))}{fb_tag})",
         }
         event_bus.emit_tool(action_entry["name"], action_entry["status"], action_entry["summary"])
         self._history_turns.append((text, f"{spoken_summary} ({res.get('url', '')})"))
@@ -1270,7 +1525,10 @@ class AgentRouter:
                 return fast_media
 
             try:
-                raw_reply, used_model = self._call_gemini_with_fallback(text)
+                if self._needs_live_grounding(text):
+                    raw_reply, used_model = self._call_gemini_grounded(text)
+                else:
+                    raw_reply, used_model = self._call_gemini_with_fallback(text)
                 clean_reply, spoken_override, suggestions = extract_structured_tail(raw_reply)
                 allow_native = bool(LANGUAGE_PROFILES.get(self.active_language, {}).get("native_script"))
                 if not allow_native:
