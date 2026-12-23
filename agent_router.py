@@ -32,6 +32,7 @@ from interactive_skills import skill_router
 from media_controller import media_controller
 from media_router import open_media as route_open_media
 from media_router import parse_media_request, resolve_platform_alias, should_auto_dispatch_media
+from music_engine import music_engine
 from memory_manager import DB_NAME as MEMORY_DB_NAME
 from memory_manager import get_recent_memories, save_fact
 from nova_events import event_bus
@@ -447,6 +448,33 @@ class AgentRouter:
             )
             return json.dumps(res)
 
+        def play_music(query: str, kind: str = "auto") -> str:
+            k = (kind or "auto").lower().strip()
+            if k in ("artist", "playlist", "artist_playlist"):
+                res = music_engine.play_artist(query)
+            else:
+                res = music_engine.play_track(query, queue_related=True)
+            router._record_tool("music_engine", "ok" if res.get("ok") else "error", res.get("message", ""))
+            return json.dumps(res)
+
+        def music_control(action: str, level: int = -1) -> str:
+            act = (action or "").lower().strip()
+            if act == "pause":
+                res = music_engine.pause()
+            elif act == "resume":
+                res = music_engine.resume()
+            elif act in ("skip", "next"):
+                res = music_engine.skip()
+            elif act == "stop":
+                res = music_engine.stop()
+            elif act == "volume" and level >= 0:
+                res = music_engine.set_volume(level)
+            else:
+                res = music_engine.get_status()
+                res["ok"] = True
+            router._record_tool("music_control", "ok" if res.get("ok") else "warn", res.get("message", str(res.get("playing"))))
+            return json.dumps(res)
+
         def spotify_control(action: str, query: str = "", volume_percent: int = -1) -> str:
             vol = None if volume_percent < 0 else volume_percent
             res = media_controller.spotify_control(action=action, query=query, volume_percent=vol)
@@ -683,6 +711,8 @@ class AgentRouter:
             broadcast_announcement,
             start_skill_game,
             open_media,
+            play_music,
+            music_control,
             spotify_control,
             youtube_play_search,
             pc_open_app,
@@ -1121,6 +1151,23 @@ class AgentRouter:
             res = {"ok": True, "message": f"[dry_run] start webcam video recording ({dur_val or 'manual'}s)"} if dry_run else capture_controller.start_video_recording(duration_s=dur_val)
 
         if res is None:
+            if low in ("stop", "stop music", "stop song", "stop track", "pause", "pause music", "pause song", "pause track", "band karo", "music band karo", "gaana band karo", "music stop", "gaana roko", "music roko", "music pause"):
+                tool_name = "music_control"
+                res = {"ok": True, "message": "[dry_run] stop music"} if dry_run else music_engine.stop()
+            elif low in ("resume", "resume music", "resume song", "continue music", "wapas chalao", "gaana chalu karo", "music resume", "music play"):
+                tool_name = "music_control"
+                res = {"ok": True, "message": "[dry_run] resume music"} if dry_run else music_engine.resume()
+            elif low in ("next", "skip", "skip song", "skip track", "skip music", "next song", "next track", "agla gaana", "next gaana"):
+                tool_name = "music_control"
+                res = {"ok": True, "message": "[dry_run] skip track"} if dry_run else music_engine.skip()
+            else:
+                m_mvol = re.match(r"^(?:set\s+)?music\s+volume(?:\s+to)?\s+(?P<lvl>\d{1,3})\s*%?$", low)
+                if m_mvol:
+                    lvl = max(0, min(100, int(m_mvol.group("lvl"))))
+                    tool_name = "music_control"
+                    res = {"ok": True, "message": f"[dry_run] music volume -> {lvl}%", "volume": lvl} if dry_run else music_engine.set_volume(lvl)
+
+        if res is None:
             m_wifi = re.match(r"^(?:please\s+)?(?P<act>toggle|turn\s+on|turn\s+off|enable|disable|check)\s+wi-?fi$", low)
             if m_wifi or low in ("wifi on", "wifi off", "wifi status", "toggle wifi"):
                 raw_act = (m_wifi.group("act") if m_wifi else low.replace("wifi", "")).strip()
@@ -1317,7 +1364,15 @@ class AgentRouter:
         plat_name = res.get("platform_name", "the platform")
         spoken_summary = res.get("announcement") or f"Opening that on {plat_name}."
         reply_base = res.get("message") or spoken_summary
-        if res.get("installed") is False and res.get("browser_fallback_url"):
+        if res.get("launch_method") == "music_engine":
+            q_preview = res.get("queue") or []
+            if q_preview and len(q_preview) > 1:
+                up_next = "\n".join(f"- {t.get('title', '')}" for t in q_preview[1:5])
+                full_markdown = f"{reply_base}\n\nUp next:\n{up_next}"
+            else:
+                full_markdown = reply_base
+            suggestions = ["Pause music", "Skip song", "Stop music"]
+        elif res.get("installed") is False and res.get("browser_fallback_url"):
             full_markdown = (
                 f"{reply_base}\n\n"
                 f"Browser search opened: [Search {res.get('title') or parsed.title} on {plat_name}]({res['browser_fallback_url']})"

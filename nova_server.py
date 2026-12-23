@@ -56,6 +56,7 @@ from audio_engine import AudioEngine
 from capture_controller import capture_controller
 from flash_briefing import get_live_weather, load_schedule
 from media_controller import media_controller
+from music_engine import music_engine
 from nova_events import event_bus
 from pc_controller import pc_controller
 from smart_home_controller import smart_home_controller
@@ -107,6 +108,7 @@ class NovaRuntime:
             on_shutdown=self.request_shutdown,
         )
         capture_controller.bind_audio_context(self.audio, self.wake)
+        music_engine.bind_pa_lock(self.audio._pa_lock)
         self._ws_clients: Set[WebSocket] = set()
         self._ws_lock = threading.Lock()
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -350,6 +352,11 @@ class NovaRuntime:
                 fut.result(timeout=1.5)
             except Exception:
                 pass
+
+        try:
+            music_engine.shutdown()
+        except Exception as exc:
+            print(f"[SHUTDOWN] music engine stop error: {exc}")
 
         try:
             capture_controller.shutdown()

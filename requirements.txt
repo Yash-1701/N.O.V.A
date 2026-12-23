@@ -16,9 +16,10 @@ pyttsx3>=2.99
 SpeechRecognition>=3.17.0
 PyAudioWPatch>=0.2.12.8
 
-# Media (Spotify & YouTube)
+# Media (Spotify, YouTube & In-Built Audio)
 spotipy>=2.26.0
 yt-dlp>=2026.12.12
+imageio-ffmpeg>=0.6.0
 
 # Windows PC Control & Telemetry
 pycaw>=20260927

@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from media_controller import media_controller
+from music_engine import music_engine
 from nova_events import event_bus
 from pc_controller import pc_controller
 
@@ -172,7 +173,7 @@ _BARE_CATEGORY_WORDS = {
 }
 
 _MUSIC_HINTS = (
-    "song", "songs", "music", "track", "album", "playlist", "gaana", "gane",
+    "song", "songs", "music", "track", "album", "playlist", "gaana", "gaane", "gane", "geet",
     "audio", "lo-fi", "lofi", "remix", "instrumental", "bhajan", "rap", "beats",
 )
 _VIDEO_HINTS = (
@@ -285,6 +286,11 @@ def _infer_media_kind(title: str, raw: str, media_type: Optional[str]) -> Tuple[
         cleaned = re.sub(r"\s+(?:ki|ke|ka)\s+playlist\b", "", title, flags=re.IGNORECASE)
         cleaned = re.sub(r"\bplaylist\b", "", cleaned, flags=re.IGNORECASE).strip(" ,.-")
         return "playlist", cleaned or title
+    m_artist_songs = re.match(r"^(?P<artist>.+?)\s+(?:ke\s+gaane|ke\s+gane|ke\s+songs?|ki\s+songs?|ka\s+gaana|songs|gaane|gane|geet)$", title.strip(), flags=re.IGNORECASE)
+    if m_artist_songs:
+        artist_clean = m_artist_songs.group("artist").strip(" ,.-")
+        if artist_clean:
+            return "artist_playlist", artist_clean
     if _TRACK_RE.search(low_raw) or low_title in _KNOWN_SONGS:
         return "track", title
     if low_title in _KNOWN_ARTISTS:
@@ -774,7 +780,9 @@ def open_media(
             app_check = {"installed": False, "display_name": display_name, "method": "error"}
 
     if display_title:
-        if canon_platform == "spotify" and eff_kind in ("playlist", "artist_playlist"):
+        if canon_platform == "spotify" and not platform:
+            announcement = f"Playing {display_title} inside Nova."
+        elif canon_platform == "spotify" and eff_kind in ("playlist", "artist_playlist"):
             announcement = f"Opening {display_title} playlist on {display_name}."
         elif canon_platform == "youtube" and sort_by_date:
             announcement = f"Opening the latest video for {display_title} on YouTube."
@@ -905,6 +913,23 @@ def open_media(
         return result
 
     if canon_platform == "spotify":
+        if clean_title and not platform:
+            kind_arg = "artist" if eff_kind in ("artist_playlist", "playlist") else "track"
+            me_res = music_engine.play(clean_title, kind=kind_arg)
+            result["ok"] = bool(me_res.get("ok"))
+            result["platform"] = "nova_music"
+            result["platform_name"] = "N.O.V.A. Music"
+            result["launch_method"] = "music_engine"
+            result["url"] = (me_res.get("track") or {}).get("url") or ""
+            result["queue_length"] = me_res.get("queue_length", 0)
+            result["queue"] = me_res.get("queue", [])
+            result["track"] = me_res.get("track")
+            result["message"] = me_res.get("message") or announcement
+            result["announcement"] = result["message"]
+            result["fallback_used"] = False
+            if not result["ok"]:
+                result["error"] = me_res.get("error", "")
+            return result
         if clean_title:
             sp_kind = eff_kind if eff_kind in ("playlist", "artist_playlist", "track") else "track"
             sp_res = media_controller.spotify_control("play", query=clean_title, media_kind=sp_kind)
