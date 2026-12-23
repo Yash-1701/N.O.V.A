@@ -61,7 +61,7 @@ from nova_events import event_bus
 from pc_controller import pc_controller
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
-from wake_listener import WakeListener
+from wake_listener import WakeListener, match_sleep_phrase
 
 UI_DIR = BASE_DIR / "ui"
 
@@ -234,11 +234,22 @@ class NovaRuntime:
         if self._is_duplicate_request(text):
             event_bus.log("INFO", "nova_server", f"Ignored duplicate voice transcript: '{text}'")
             return
+        if match_sleep_phrase(text):
+            self.wake.sleep_session(reason="stop_listening")
+
+            def _sleep_worker() -> None:
+                self.agent.process_message(text, source=source, speak_reply=True)
+                self.wake.sleep_session(reason="stop_listening")
+
+            threading.Thread(target=_sleep_worker, daemon=True, name="NOVA_SleepTurn").start()
+            return
         self.wake.touch_session(reason=source)
 
         def _worker() -> None:
             result = self.agent.process_message(text, source=source, speak_reply=True)
-            if result.get("exit"):
+            if result.get("sleep"):
+                self.wake.sleep_session(reason="stop_listening")
+            elif result.get("exit"):
                 self.request_shutdown()
 
         threading.Thread(target=_worker, daemon=True, name="NOVA_VoiceTurn").start()
@@ -246,9 +257,13 @@ class NovaRuntime:
     def handle_chat_async(self, text: str, speak: bool = True) -> Dict[str, Any]:
         if self._is_duplicate_request(text):
             return {"ok": True, "duplicate": True, "exit": False}
-        self.wake.touch_session(reason="chat")
+        is_sleep = match_sleep_phrase(text)
+        if not is_sleep:
+            self.wake.touch_session(reason="chat")
         result = self.agent.process_message(text, source="chat", speak_reply=speak)
-        if result.get("exit"):
+        if is_sleep or result.get("sleep"):
+            self.wake.sleep_session(reason="stop_listening")
+        elif result.get("exit"):
             threading.Thread(target=self.request_shutdown, daemon=True).start()
         return result
 

@@ -63,3 +63,32 @@ Direct use of automatic function calling (AFC) in Models.generate_content is not
 [19:27:52] [INFO] [wake_listener] Wake listener stopped cleanly.
 [19:27:53] [INFO] [audio_engine] Audio engine shut down cleanly.
 [2026-12-23 19:36:02] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\python.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-23 19:45:49] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[19:45:51] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[19:45:51] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[19:45:52] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good evening, Boss. How is your day going?
+[19:46:03] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=chat). No wake word needed.
+[19:46:03] [INFO] [media_router] Playing Karan Aujla inside Nova. (reason=inferred_music, kind=artist_playlist)
+[19:46:04] [INFO] [wake_listener] Bare wake detected; waiting silently for up to 2.5s buffer.
+[19:46:06] [INFO] [music_engine] Playing 'Ashke Karan Aujla' inside N.O.V.A. (4 track(s) queued). [source=inbuilt_audio, play_id=1]
+[19:46:06] [INFO] [music_engine] Now playing: 'Ashke Karan Aujla' (3 left in queue).
+[19:46:08] [INFO] [wake_listener] Post-wake buffer expired with no command; returning to passive sleep.
+[19:47:30] [INFO] [music_engine] Music playback stopped.
+Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message. Similarly, direct use of AFC in Models.generate_content_stream is not recommended. Instead, we recommend to use AFC in Chat.send_message_stream.
+[19:48:02] [INFO] [agent_router] Google Search grounding via gemini-3.5-flash-lite unavailable; falling back (ClientError: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check y)
+[19:48:21] [INFO] [wake_listener] Hard stop barge-in detected: 'stop'
+[19:48:22] [INFO] [audio_engine] Speech stopped by user.
+[19:48:37] [WARNING] [agent_router] Model gemini-3.5-flash-lite failed; trying next fallback: ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+[19:48:57] [WARNING] [agent_router] Model gemini-3.1-flash-lite failed; trying next fallback: ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+[19:49:02] [WARNING] [agent_router] Model gemini-flash-latest failed; trying next fallback: ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+[19:49:02] [ERROR] [agent_router] Brain error: RuntimeError: All Gemini models failed: gemini-3.5-flash-lite -> ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}} | gemini-3.1-flash-lite -> ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}} | gemini-flash-latest -> ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+[19:49:02] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[19:49:02] [INFO] [music_engine] Music engine shut down cleanly.
+[19:49:04] [INFO] [wake_listener] Wake listener stopped cleanly.
+[19:49:04] [INFO] [audio_engine] Audio engine shut down cleanly.

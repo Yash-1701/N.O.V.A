@@ -39,7 +39,7 @@ from nova_events import event_bus
 from pc_controller import COMMON_SITES, pc_controller
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
-from wake_listener import match_greeting_reply
+from wake_listener import SLEEP_CONFIRMATION, match_greeting_reply, match_sleep_phrase
 
 load_dotenv()
 
@@ -1453,6 +1453,37 @@ class AgentRouter:
                 "reply": "Shutting down gracefully. Goodbye, Boss.",
                 "suggestions": [],
                 "actions": [],
+            }
+
+        if match_sleep_phrase(text):
+            event_bus.emit_audio_level("mic", 0.0)
+            event_bus.set_state("idle", "Standing by")
+            action_entry = {"name": "sleep_mode", "status": "ok", "summary": "Entered wake-word-only sleep mode"}
+            event_bus.emit_tool("sleep_mode", "ok", action_entry["summary"])
+            msg = event_bus.emit_message(
+                "assistant",
+                SLEEP_CONFIRMATION,
+                spoken_text=SLEEP_CONFIRMATION,
+                tools=[action_entry],
+                suggestions=["Hey Nova"],
+                model="sleep_router",
+                source=source,
+            )
+            if speak_reply and self.speak_fn and not dry_run_media:
+                self.speak_fn(SLEEP_CONFIRMATION, interrupt=True)
+            event_bus.set_state("idle", "Standing by")
+            return {
+                "ok": True,
+                "exit": False,
+                "sleep": True,
+                "spoken_summary": SLEEP_CONFIRMATION,
+                "full_markdown": SLEEP_CONFIRMATION,
+                "reply": SLEEP_CONFIRMATION,
+                "model": "sleep_router",
+                "tools": [action_entry],
+                "actions": [action_entry],
+                "suggestions": ["Hey Nova"],
+                "message": msg,
             }
 
         event_bus.emit_message("user", text, source=source)

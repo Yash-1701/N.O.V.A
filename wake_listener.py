@@ -108,10 +108,34 @@ HARD_STOP_PATTERNS = (
     "bas",
 )
 
+SLEEP_PHRASES = (
+    "stop listening",
+    "go to sleep",
+    "sleep mode",
+    "sunna band karo",
+    "so jao",
+)
+
+SLEEP_CONFIRMATION = "Going to sleep, Boss. Say Nova when you need me."
+
+def match_sleep_phrase(text: str) -> bool:
+    clean = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        return False
+    clean = re.sub(r"^(?:hey\s+|ok\s+|okay\s+|hi\s+|hello\s+)?(?:nova|innova|inova|noah)\s+", "", clean).strip()
+    if clean in SLEEP_PHRASES:
+        return True
+    if any(clean.startswith(p) and len(clean.split()) <= len(p.split()) + 2 for p in SLEEP_PHRASES):
+        return True
+    return False
+
 def match_hard_stop(text: str) -> bool:
     clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
     clean = re.sub(r"\s+", " ", clean)
     if not clean:
+        return False
+    if match_sleep_phrase(clean):
         return False
     if clean == "stop":
         return True
@@ -316,11 +340,12 @@ class WakeListener:
         with self._session_lock:
             was_active = self._session_expires_at > 0.0
             self._session_expires_at = 0.0
-        if was_active:
-            event_bus.log("INFO", "wake_listener", f"Returning to passive sleep mode ({reason}).")
+        event_bus.emit_audio_level("mic", 0.0)
+        if was_active or reason in ("stop_listening", "manual"):
+            event_bus.log("INFO", "wake_listener", f"Returning to strict wake-word sleep mode ({reason}).")
             self._emit_session_state(False, reason=reason)
-            if not self._stop_event.is_set() and event_bus.state in ("idle", "listening"):
-                event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
+            if not self._stop_event.is_set():
+                event_bus.set_state("idle", "Standing by")
 
     def get_session_state(self) -> Dict[str, Any]:
         return {
@@ -446,7 +471,10 @@ class WakeListener:
                         if ambient_duration > 0:
                             recognizer.adjust_for_ambient_noise(source_cm, duration=ambient_duration)
                         if orig_stream is not None:
-                            meter = _LevelMeterStream(orig_stream, is_muted_fn=self.audio.is_speaking)
+                            meter = _LevelMeterStream(
+                                orig_stream,
+                                is_muted_fn=lambda: self.audio.is_speaking() or not self.session_active,
+                            )
                             source_cm.stream = meter
                         audio = recognizer.listen(
                             source_cm,
@@ -720,6 +748,23 @@ class WakeListener:
 
             if in_active_session:
                 cleaned = self._strip_wake_word(text) if self._is_wake(text) else text
+                if cleaned and match_sleep_phrase(cleaned):
+                    event_bus.emit_transcript(cleaned, language=result.get("language", ""), final=True)
+                    event_bus.log("INFO", "wake_listener", f"Sleep phrase detected: '{cleaned}'")
+                    self.sleep_session(reason="stop_listening")
+                    event_bus.emit_message(
+                        "assistant",
+                        SLEEP_CONFIRMATION,
+                        spoken_text=SLEEP_CONFIRMATION,
+                        tools=[{"name": "sleep_mode", "status": "ok", "summary": "Returned to wake-word-only sleep"}],
+                        suggestions=["Hey Nova"],
+                        model="sleep_router",
+                        source="voice_session",
+                    )
+                    self.audio.speak(SLEEP_CONFIRMATION, save=False, block=True, interrupt=True)
+                    event_bus.emit_audio_level("mic", 0.0)
+                    event_bus.set_state("idle", "Standing by")
+                    continue
                 if cleaned:
                     event_bus.emit_transcript(cleaned, language=result.get("language", ""), final=True)
                     self._dispatch_command(cleaned, "voice_session")
@@ -730,6 +775,12 @@ class WakeListener:
             if self._is_wake(text):
                 remainder = self._strip_wake_word(text)
                 if len(remainder) >= 3:
+                    if match_sleep_phrase(remainder):
+                        self.sleep_session(reason="stop_listening")
+                        event_bus.emit_audio_level("mic", 0.0)
+                        event_bus.set_state("idle", "Standing by")
+                        self.audio.speak(SLEEP_CONFIRMATION, save=False, block=True, interrupt=True)
+                        continue
                     event_bus.emit_transcript(remainder, language=result.get("language", ""), final=True)
                     event_bus.log("INFO", "wake_listener", f"One-shot wake command captured: '{remainder}'")
                     self._dispatch_command(remainder, "voice_wake")
@@ -761,13 +812,20 @@ class WakeListener:
                         cmd = follow["text"].strip()
                         cmd_clean = self._strip_wake_word(cmd) if self._is_wake(cmd) else cmd
                         if cmd_clean:
+                            if match_sleep_phrase(cmd_clean):
+                                self.sleep_session(reason="stop_listening")
+                                event_bus.emit_audio_level("mic", 0.0)
+                                event_bus.set_state("idle", "Standing by")
+                                self.audio.speak(SLEEP_CONFIRMATION, save=False, block=True, interrupt=True)
+                                continue
                             self._dispatch_command(cmd_clean, "voice_wake")
                             continue
                     if greeting:
                         self.activate_session(reason="greeting_wake")
                     else:
                         event_bus.log("INFO", "wake_listener", "Post-wake buffer expired with no command; returning to passive sleep.")
-                        event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
+                        event_bus.emit_audio_level("mic", 0.0)
+                        event_bus.set_state("idle", "Standing by")
 
     def stop(self) -> None:
         self._stop_event.set()
