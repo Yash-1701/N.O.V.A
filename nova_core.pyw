@@ -37,6 +37,7 @@ def run_cli_mode(enable_wake: bool = True) -> None:
             pass
 
     def _handle_voice(text: str, source: str) -> None:
+        wake.touch_session(reason=source)
         print(f"\n[BOSS ({source})]: {text}")
         if is_exit_command(text):
             _shutdown()
@@ -58,7 +59,7 @@ def run_cli_mode(enable_wake: bool = True) -> None:
     reminder_engine.start()
     wake.start(enable_wake=enable_wake)
 
-    print("N.O.V.A. v2 CLI Online. Say 'Hey Nova' or type commands below ('exit' to quit).")
+    print("Nova v2 CLI Online. Say 'Nova' (or any greeting + 'Nova') or type below ('exit' to quit).")
     audio.speak("Systems online. Standing by, Boss.", save=False)
 
     try:
@@ -73,6 +74,7 @@ def run_cli_mode(enable_wake: bool = True) -> None:
             if is_exit_command(user_text):
                 _shutdown()
                 break
+            wake.touch_session(reason="cli")
             res = agent.process_message(user_text, source="cli", speak_reply=True)
             if res.get("exit"):
                 _shutdown()
@@ -91,7 +93,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="N.O.V.A. v2 Desktop AI")
     parser.add_argument("--cli", action="store_true", help="Run headless CLI voice/chat mode instead of HUD")
     parser.add_argument("--browser", action="store_true", help="Open HUD in default browser instead of pywebview")
-    parser.add_argument("--wake", action="store_true", help="Enable continuous wake-word mode on startup")
+    parser.add_argument("--no-wake", action="store_true", help="Start with continuous wake-word mode paused")
+    parser.add_argument("--wake", action="store_true", help="Enable continuous wake-word mode on startup (default)")
     parser.add_argument("--port", type=int, default=0, help="HUD server port (0 = auto)")
     parser.add_argument("--test-tts", action="store_true", help="Run TTS smoke test")
     parser.add_argument("--test-mic", action="store_true", help="Run microphone smoke test")
@@ -102,9 +105,9 @@ def main() -> None:
         sys.exit(run_smoke_tests(args.test_tts, args.test_mic, args.test_brain))
 
     if args.cli:
-        run_cli_mode(enable_wake=True)
+        run_cli_mode(enable_wake=(not args.no_wake))
     else:
-        launch_hud(port=args.port, browser_only=args.browser, enable_wake=args.wake)
+        launch_hud(port=args.port, browser_only=args.browser, enable_wake=(not args.no_wake))
 
 
 if __name__ == "__main__":

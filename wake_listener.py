@@ -1,23 +1,64 @@
-"""Dedicated wake-word & push-to-talk background listener thread."""
+"""Dedicated wake-word, post-wake buffer, pause-tolerant capture & 10-minute active session listener."""
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
-from audio_engine import AudioEngine
+import speech_recognition as sr
+
+from audio_engine import AudioEngine, _DEVANAGARI_RE, transliterate_devanagari_to_roman
 from nova_events import event_bus
 
+# Flexible wake phrases (greeting variants + STT mishearings, matched case-insensitively)
 WAKE_PATTERNS = (
-    "hey nova",
-    "ok nova",
-    "hi nova",
+    "good morning nova",
+    "good afternoon nova",
+    "good evening nova",
+    "good night nova",
+    "good morning innova",
+    "good afternoon innova",
+    "good evening innova",
+    "good night innova",
+    "good morning inova",
+    "good evening inova",
+    "good night inova",
     "hello nova",
-    "nova",
+    "hello innova",
+    "hello inova",
+    "hey innova",
+    "hey inova",
+    "hey enova",
+    "hey nova",
+    "hi nova",
+    "hi innova",
+    "hi inova",
+    "ok nova",
+    "ok innova",
+    "okay nova",
+    "okay innova",
+    "namaste nova",
+    "hey noah",
+    "innova",
+    "inova",
+    "enova",
     "no va",
     "know va",
+    "nova",
+    "noah",
+    "nava",
+    "nowa",
+    "noba",
+    "इनोवा",
     "नोवा",
+)
+
+# Longest-first regex alternation so full greeting prefixes strip cleanly before dispatch
+_WAKE_STRIP_RE = re.compile(
+    r"(?:^|[\s,]+)(?:" + "|".join(re.escape(p) for p in sorted(WAKE_PATTERNS, key=len, reverse=True)) + r")(?:[\s,.:!?-]+|$)",
+    flags=re.IGNORECASE,
 )
 
 EXIT_WAKE_PATTERNS = (
@@ -28,37 +69,148 @@ EXIT_WAKE_PATTERNS = (
     "shut down nova",
     "exit nova",
     "quit nova",
+    "goodbye innova",
+    "bye innova",
+    "shutdown innova",
 )
 
 
+def _clamp_buffer(seconds: float) -> float:
+    return max(5.0, min(10.0, float(seconds)))
+
+
 class WakeListener:
-    """Runs passive wake-word listening or on-demand push-to-talk without blocking UI."""
+    """Runs passive wake-word listening, silent post-wake thinking buffer, and a 10-min active session."""
 
     def __init__(
         self,
         audio_engine: AudioEngine,
         on_command: Callable[[str, str], None],
         on_shutdown: Callable[[], None],
+        *,
+        post_wake_buffer_s: Optional[float] = None,
+        session_timeout_s: Optional[float] = None,
+        pause_threshold_s: float = 3.0,
+        non_speaking_duration_s: float = 1.2,
+        phrase_time_limit_s: float = 22.0,
     ) -> None:
         self.audio = audio_engine
         self.on_command = on_command
         self.on_shutdown = on_shutdown
 
+        env_buf = os.getenv("NOVA_POST_WAKE_BUFFER_SECONDS", "").strip()
+        raw_buf = post_wake_buffer_s if post_wake_buffer_s is not None else (float(env_buf) if env_buf else 7.0)
+        self.post_wake_buffer_s: float = _clamp_buffer(raw_buf)
+
+        env_sess = os.getenv("NOVA_ACTIVE_SESSION_SECONDS", "").strip()
+        raw_sess = session_timeout_s if session_timeout_s is not None else (float(env_sess) if env_sess else 600.0)
+        self.session_timeout_s: float = max(30.0, float(raw_sess))
+
+        # Pause tolerance tuned for natural mid-sentence hesitations
+        self.pause_threshold_s: float = max(2.0, min(4.0, float(pause_threshold_s)))
+        self.non_speaking_duration_s: float = max(0.8, min(1.8, float(non_speaking_duration_s)))
+        self.phrase_time_limit_s: float = max(15.0, min(30.0, float(phrase_time_limit_s)))
+
         self._stop_event = threading.Event()
         self._wake_enabled = threading.Event()
         self._ptt_event = threading.Event()
+        self._session_lock = threading.Lock()
+        self._session_expires_at: float = 0.0
         self._thread: Optional[threading.Thread] = None
 
+    # ------------------------------------------------------------------
+    # Active 10-minute session helpers
+    # ------------------------------------------------------------------
     @property
     def wake_enabled(self) -> bool:
         return self._wake_enabled.is_set()
 
-    def start(self, enable_wake: bool = False) -> None:
-        """Starts the listener thread; wake-word starts paused unless requested."""
+    @property
+    def session_active(self) -> bool:
+        with self._session_lock:
+            return self._session_expires_at > time.monotonic()
+
+    @property
+    def session_remaining_s(self) -> int:
+        with self._session_lock:
+            rem = self._session_expires_at - time.monotonic()
+            return max(0, int(round(rem)))
+
+    def _emit_session_state(self, active: bool, reason: str = "") -> None:
+        event_bus.emit(
+            "session",
+            {
+                "active": active,
+                "remaining_s": self.session_remaining_s,
+                "timeout_s": int(self.session_timeout_s),
+                "reason": reason,
+            },
+        )
+
+    def activate_session(self, reason: str = "wake") -> None:
+        """Unlocks or extends the active conversation window to the full timeout (default 10 min)."""
+        with self._session_lock:
+            was_active = self._session_expires_at > time.monotonic()
+            self._session_expires_at = time.monotonic() + self.session_timeout_s
+        if not was_active:
+            mins = round(self.session_timeout_s / 60.0, 1)
+            event_bus.log(
+                "INFO",
+                "wake_listener",
+                f"Active session unlocked for {mins:g} min (trigger={reason}). No wake word needed.",
+            )
+        self._emit_session_state(True, reason=reason)
+
+    def touch_session(self, reason: str = "interaction") -> None:
+        """Extends an active session (or unlocks one on user interaction)."""
+        self.activate_session(reason=reason)
+
+    def sleep_session(self, reason: str = "timeout") -> None:
+        """Transitions cleanly back to passive sleep mode waiting for a wake phrase."""
+        with self._session_lock:
+            was_active = self._session_expires_at > 0.0
+            self._session_expires_at = 0.0
+        if was_active:
+            event_bus.log("INFO", "wake_listener", f"Returning to passive sleep mode ({reason}).")
+            self._emit_session_state(False, reason=reason)
+            if not self._stop_event.is_set() and event_bus.state in ("idle", "listening"):
+                event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
+
+    def get_session_state(self) -> Dict[str, Any]:
+        return {
+            "active": self.session_active,
+            "remaining_s": self.session_remaining_s,
+            "timeout_s": int(self.session_timeout_s),
+            "post_wake_buffer_s": self.post_wake_buffer_s,
+            "pause_threshold_s": self.pause_threshold_s,
+            "non_speaking_duration_s": self.non_speaking_duration_s,
+            "phrase_time_limit_s": self.phrase_time_limit_s,
+        }
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def start(self, enable_wake: bool = True) -> None:
+        """Starts the listener thread; passive wake-word listening starts ON by default."""
         if enable_wake:
             self._wake_enabled.set()
+        else:
+            self._wake_enabled.clear()
         if self._thread and self._thread.is_alive():
             return
+
+        # Enumerate and log active mic BEFORE launching thread so PortAudio isn't raced
+        mics = self.audio.list_microphones()
+        active_idx = self.audio.selected_mic_index
+        active_desc = "auto-default"
+        if active_idx is not None:
+            match = next((m for m in mics if m["index"] == active_idx), None)
+            active_desc = f"[{active_idx}] {match['name']}" if match else f"[{active_idx}]"
+        else:
+            default_mic = next((m for m in mics if m.get("is_default")), None)
+            if default_mic:
+                active_desc = f"default [{default_mic['index']}] {default_mic['name']}"
+
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._loop,
@@ -69,8 +221,15 @@ class WakeListener:
         event_bus.log(
             "INFO",
             "wake_listener",
-            f"Wake listener thread ready (wake_mode={'ON' if self.wake_enabled else 'OFF'}).",
+            (
+                f"Wake listener online (wake_mode={'ON' if self.wake_enabled else 'OFF'}, "
+                f"mic={active_desc}, buffer={self.post_wake_buffer_s:g}s, "
+                f"pause={self.pause_threshold_s:g}s, non_speaking={self.non_speaking_duration_s:g}s, "
+                f"phrase_limit={self.phrase_time_limit_s:g}s, session={int(self.session_timeout_s)}s)."
+            ),
         )
+        event_bus.emit("wake_mode", {"enabled": self.wake_enabled})
+        self._emit_session_state(self.session_active, reason="startup")
 
     def set_wake_enabled(self, enabled: bool) -> bool:
         if enabled:
@@ -78,21 +237,25 @@ class WakeListener:
             event_bus.log("INFO", "wake_listener", "Continuous wake-word listening ENABLED.")
         else:
             self._wake_enabled.clear()
+            self.sleep_session(reason="wake_disabled")
             event_bus.log("INFO", "wake_listener", "Continuous wake-word listening PAUSED.")
         event_bus.emit("wake_mode", {"enabled": enabled})
         return enabled
 
     def trigger_push_to_talk(self) -> None:
-        """Interrupts any TTS playback and triggers an immediate single command listen."""
+        """Interrupts any TTS playback, unlocks session, and triggers immediate pause-tolerant listen."""
         if self.audio.is_speaking():
             self.audio.stop_speaking(silent=True)
+        self.activate_session(reason="push_to_talk")
         self._ptt_event.set()
 
+    # ------------------------------------------------------------------
+    # Wake phrase matching & stripping
+    # ------------------------------------------------------------------
     def _strip_wake_word(self, text: str) -> str:
-        cleaned = text.strip()
-        for pat in WAKE_PATTERNS:
-            cleaned = re.sub(rf"\b{re.escape(pat)}\b[,:\s]*", "", cleaned, flags=re.IGNORECASE).strip()
-        return cleaned
+        """Strips wake phrases/greetings ('good morning nova', 'hey innova', etc.), leaving the command."""
+        cleaned = _WAKE_STRIP_RE.sub(" ", text).strip(" ,.:!?-")
+        return re.sub(r"\s+", " ", cleaned).strip()
 
     def _is_exit_wake(self, text: str) -> bool:
         clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
@@ -100,17 +263,140 @@ class WakeListener:
 
     def _is_wake(self, text: str) -> bool:
         low = text.lower()
-        return any(pat in low for pat in WAKE_PATTERNS)
+        return any(
+            re.search(rf"(?:^|\W){re.escape(pat)}(?:\W|$)", low) if pat.isascii() else (pat in low)
+            for pat in WAKE_PATTERNS
+        )
+
+    # ------------------------------------------------------------------
+    # Pause-tolerant STT capture (reuses AudioEngine locks without altering audio_engine.py)
+    # ------------------------------------------------------------------
+    def _listen_tolerant(
+        self,
+        *,
+        timeout: float,
+        phrase_time_limit: float,
+        pause_threshold: float,
+        non_speaking_duration: float,
+        ambient_duration: float = 0.2,
+        emit_state: bool = True,
+        emit_transcript_events: bool = True,
+    ) -> Dict[str, Any]:
+        if self._stop_event.is_set() or self.audio._shutdown_event.is_set():
+            return {"ok": False, "text": "", "language": "", "error": "cancelled"}
+
+        if not self.audio.mic_lock.acquire(timeout=1.5):
+            return {"ok": False, "text": "", "language": "", "error": "Microphone busy"}
+
+        recognizer = sr.Recognizer()
+        recognizer.dynamic_energy_threshold = True
+        recognizer.pause_threshold = pause_threshold
+        # SpeechRecognition requires non_speaking_duration <= pause_threshold
+        recognizer.non_speaking_duration = min(non_speaking_duration, pause_threshold - 0.1)
+
+        audio = None
+        last_err: Optional[str] = None
+        used_mic: Optional[int] = None
+
+        try:
+            if emit_state:
+                event_bus.set_state("listening", "Listening...")
+
+            for mic_idx in self.audio._candidate_mic_indices():
+                if self._stop_event.is_set() or self.audio._shutdown_event.is_set():
+                    return {"ok": False, "text": "", "language": "", "error": "cancelled"}
+                try:
+                    mic = sr.Microphone(device_index=mic_idx) if mic_idx is not None else sr.Microphone()
+                    with self.audio._pa_lock:
+                        source_cm = mic.__enter__()
+                    try:
+                        if ambient_duration > 0:
+                            recognizer.adjust_for_ambient_noise(source_cm, duration=ambient_duration)
+                        audio = recognizer.listen(
+                            source_cm,
+                            timeout=timeout,
+                            phrase_time_limit=phrase_time_limit,
+                        )
+                    finally:
+                        with self.audio._pa_lock:
+                            mic.__exit__(None, None, None)
+                    used_mic = mic_idx
+                    last_err = None
+                    break
+                except sr.WaitTimeoutError:
+                    return {"ok": False, "text": "", "language": "", "error": "timeout"}
+                except Exception as exc:
+                    last_err = f"mic({mic_idx}): {exc}"
+                    event_bus.log("WARNING", "wake_listener", f"Mic attempt {mic_idx} failed, trying fallback", exc)
+                    continue
+
+            if audio is None:
+                self.audio.last_error = last_err or "No working microphone found"
+                event_bus.log("ERROR", "wake_listener", f"Speech capture failed: {self.audio.last_error}")
+                return {"ok": False, "text": "", "language": "", "error": self.audio.last_error}
+
+            transcript = ""
+            detected_lang = ""
+            for lang in ("en-IN", "hi-IN"):
+                try:
+                    res = recognizer.recognize_google(audio, language=lang)
+                    if res and res.strip():
+                        raw_text = res.strip()
+                        if lang == "hi-IN" and _DEVANAGARI_RE.search(raw_text):
+                            transcript = transliterate_devanagari_to_roman(raw_text)
+                            detected_lang = "en-IN (from hi-IN)"
+                        else:
+                            transcript = raw_text
+                            detected_lang = lang
+                        break
+                except sr.UnknownValueError:
+                    continue
+                except sr.RequestError as req_exc:
+                    last_err = f"Speech recognition API error ({lang}): {req_exc}"
+                    event_bus.log("ERROR", "wake_listener", last_err)
+                except Exception as rec_exc:
+                    last_err = f"Recognition error ({lang}): {rec_exc}"
+                    event_bus.log("WARNING", "wake_listener", last_err)
+
+            if not transcript:
+                return {"ok": False, "text": "", "language": "", "error": last_err or "no_speech"}
+
+            if _DEVANAGARI_RE.search(transcript):
+                transcript = transliterate_devanagari_to_roman(transcript)
+
+            if emit_transcript_events:
+                event_bus.emit_transcript(transcript, language=detected_lang, final=True)
+            return {
+                "ok": True,
+                "text": transcript,
+                "language": detected_lang,
+                "mic_index": used_mic,
+                "error": None,
+            }
+        finally:
+            self.audio.mic_lock.release()
+            if emit_state and event_bus.state == "listening" and not self._stop_event.is_set():
+                label = (
+                    f"Active session ({max(1, self.session_remaining_s // 60)}m left)"
+                    if self.session_active
+                    else "Sleeping — say 'Nova' to wake"
+                )
+                event_bus.set_state("idle", label)
+
+    def _dispatch_command(self, text: str, source: str) -> None:
+        self.activate_session(reason=source)
+        self.on_command(text, source)
 
     def _handle_ptt(self) -> None:
         self._ptt_event.clear()
-        result = self.audio.listen_once(
-            timeout=7.0,
-            phrase_time_limit=18.0,
+        result = self._listen_tolerant(
+            timeout=self.post_wake_buffer_s,
+            phrase_time_limit=self.phrase_time_limit_s,
+            pause_threshold=self.pause_threshold_s,
+            non_speaking_duration=self.non_speaking_duration_s,
             ambient_duration=0.25,
             emit_state=True,
             emit_transcript_events=True,
-            cancel_event=self._stop_event,
         )
         if not result.get("ok"):
             err = result.get("error")
@@ -123,7 +409,7 @@ class WakeListener:
 
         text = result.get("text", "").strip()
         if text:
-            self.on_command(text, "voice_ptt")
+            self._dispatch_command(text, "voice_ptt")
 
     def _loop(self) -> None:
         consecutive_errors = 0
@@ -134,20 +420,41 @@ class WakeListener:
                 consecutive_errors = 0
                 continue
 
-            # 2. If wake mode is off or NOVA is currently speaking, sleep briefly
+            # 2. Check if an active 10-minute session just expired
+            with self._session_lock:
+                expired = self._session_expires_at > 0.0 and self._session_expires_at <= time.monotonic()
+            if expired:
+                self.sleep_session(reason="10-minute inactivity timeout")
+
+            # 3. If wake mode is off or Nova is currently speaking, sleep briefly
             if not self._wake_enabled.is_set() or self.audio.is_speaking():
                 time.sleep(0.15)
                 continue
 
-            # 3. Passive wake-word scan
-            result = self.audio.listen_once(
-                timeout=3.5,
-                phrase_time_limit=4.0,
-                ambient_duration=0.2,
-                emit_state=False,
-                emit_transcript_events=False,
-                cancel_event=self._stop_event,
-            )
+            in_active_session = self.session_active
+
+            # 4. Active session: NO wake word required, tolerant pauses for natural conversation
+            if in_active_session:
+                result = self._listen_tolerant(
+                    timeout=3.5,
+                    phrase_time_limit=self.phrase_time_limit_s,
+                    pause_threshold=self.pause_threshold_s,
+                    non_speaking_duration=self.non_speaking_duration_s,
+                    ambient_duration=0.15,
+                    emit_state=False,
+                    emit_transcript_events=False,
+                )
+            else:
+                # 5. Passive sleep mode: listen for flexible wake phrases (also long enough for one-shot commands)
+                result = self._listen_tolerant(
+                    timeout=4.0,
+                    phrase_time_limit=self.phrase_time_limit_s,
+                    pause_threshold=self.pause_threshold_s,
+                    non_speaking_duration=self.non_speaking_duration_s,
+                    ambient_duration=0.2,
+                    emit_state=False,
+                    emit_transcript_events=False,
+                )
 
             if self._ptt_event.is_set():
                 continue
@@ -156,7 +463,7 @@ class WakeListener:
                 err = result.get("error")
                 if err in ("timeout", "no_speech", "cancelled", "Microphone busy"):
                     consecutive_errors = 0
-                    time.sleep(0.1)
+                    time.sleep(0.08)
                 else:
                     consecutive_errors += 1
                     if consecutive_errors >= 5:
@@ -168,7 +475,7 @@ class WakeListener:
                         self.set_wake_enabled(False)
                         consecutive_errors = 0
                     else:
-                        time.sleep(0.6)
+                        time.sleep(0.5)
                 continue
 
             consecutive_errors = 0
@@ -182,30 +489,59 @@ class WakeListener:
                 self.on_shutdown()
                 return
 
+            # Active session: dispatch directly (stripping optional "Nova" prefix if repeated)
+            if in_active_session:
+                cleaned = self._strip_wake_word(text) if self._is_wake(text) else text
+                if cleaned:
+                    event_bus.emit_transcript(cleaned, language=result.get("language", ""), final=True)
+                    self._dispatch_command(cleaned, "voice_session")
+                else:
+                    # User said just "Nova" again during active session -> refresh 10-min timer silently
+                    self.activate_session(reason="wake_refresh")
+                continue
+
+            # Passive sleep mode: require a supported wake phrase
             if self._is_wake(text):
-                event_bus.emit_transcript(text, language=result.get("language", ""), final=True)
                 remainder = self._strip_wake_word(text)
                 if len(remainder) >= 3:
-                    # One-shot command like "Nova, turn on living room lights"
-                    self.on_command(remainder, "voice_wake")
+                    # Single-breath command after wake/greeting prefix -> NO greeting, dispatch immediately & unlock 10-min session
+                    event_bus.emit_transcript(remainder, language=result.get("language", ""), final=True)
+                    event_bus.log("INFO", "wake_listener", f"One-shot wake command captured: '{remainder}'")
+                    self._dispatch_command(remainder, "voice_wake")
                 else:
-                    # Just "Nova" -> acknowledge and listen for the follow-up command
-                    self.audio.speak("Yes Boss, listening.", save=False, block=True)
-                    follow = self.audio.listen_once(
-                        timeout=7.0,
-                        phrase_time_limit=16.0,
-                        ambient_duration=0.2,
+                    # Bare wake phrase -> silent post-wake thinking buffer (NO spoken greeting!)
+                    event_bus.emit_transcript(text, language=result.get("language", ""), final=True)
+                    event_bus.log(
+                        "INFO",
+                        "wake_listener",
+                        f"Wake detected; waiting silently for up to {self.post_wake_buffer_s:g}s thinking buffer.",
+                    )
+                    event_bus.set_state("listening", f"Ready — waiting up to {int(self.post_wake_buffer_s)}s...")
+                    follow = self._listen_tolerant(
+                        timeout=self.post_wake_buffer_s,
+                        phrase_time_limit=self.phrase_time_limit_s,
+                        pause_threshold=self.pause_threshold_s,
+                        non_speaking_duration=self.non_speaking_duration_s,
+                        ambient_duration=0.15,
                         emit_state=True,
                         emit_transcript_events=True,
-                        cancel_event=self._stop_event,
                     )
                     if follow.get("ok") and follow.get("text"):
-                        self.on_command(follow["text"], "voice_wake")
+                        cmd = follow["text"].strip()
+                        cmd_clean = self._strip_wake_word(cmd) if self._is_wake(cmd) else cmd
+                        if cmd_clean:
+                            self._dispatch_command(cmd_clean, "voice_wake")
+                            continue
+                    # Nothing spoken before buffer expired -> stay in passive sleep mode
+                    event_bus.log("INFO", "wake_listener", "Post-wake buffer expired with no command; returning to passive sleep.")
+                    event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
 
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_enabled.clear()
         self._ptt_event.clear()
+        with self._session_lock:
+            self._session_expires_at = 0.0
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.5)
         event_bus.log("INFO", "wake_listener", "Wake listener stopped cleanly.")

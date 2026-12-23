@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -95,11 +96,14 @@ class NovaRuntime:
         self._last_weather_fetch: float = 0.0
         self._started = False
 
+        # Default wake-word listening ON so HUD starts listening immediately without manual toggling
+        self._default_wake: bool = True
+
         # Hook existing timer/reminder daemon to our isolated TTS worker
         reminder_engine.set_speech_callback(lambda msg: self.audio.speak(msg, save=False))
         event_bus.subscribe(self._on_bus_event)
 
-    def start_background(self, enable_wake: bool = False) -> None:
+    def start_background(self, enable_wake: bool = True) -> None:
         if self._started:
             return
         self._started = True
@@ -118,8 +122,8 @@ class NovaRuntime:
         )
         self._telemetry_thread.start()
 
-        event_bus.log("INFO", "nova_server", "All N.O.V.A. subsystems online.")
-        event_bus.set_state("idle", "Standing by")
+        event_bus.log("INFO", "nova_server", "All Nova subsystems online.")
+        event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._ws_loop = loop
@@ -143,6 +147,8 @@ class NovaRuntime:
 
     def _on_voice_command(self, text: str, source: str) -> None:
         """Called by wake listener thread when a Hinglish/English voice command arrives."""
+        self.wake.touch_session(reason=source)
+
         def _worker() -> None:
             result = self.agent.process_message(text, source=source, speak_reply=True)
             if result.get("exit"):
@@ -152,6 +158,7 @@ class NovaRuntime:
 
     def handle_chat_async(self, text: str, speak: bool = True) -> Dict[str, Any]:
         """Handles a chat message from REST/WS; runs synchronously in worker thread."""
+        self.wake.touch_session(reason="chat")
         result = self.agent.process_message(text, source="chat", speak_reply=speak)
         if result.get("exit"):
             threading.Thread(target=self.request_shutdown, daemon=True).start()
@@ -171,6 +178,7 @@ class NovaRuntime:
             "state": event_bus.state,
             "state_detail": event_bus.state_detail,
             "wake_enabled": self.wake.wake_enabled,
+            "session": self.wake.get_session_state(),
             "mic_index": self.audio.selected_mic_index,
             "tts_voice": self.audio.voice,
             "weather": self._cached_weather,
@@ -184,8 +192,27 @@ class NovaRuntime:
         }
 
     def _refresh_weather(self) -> None:
+        """Resolves city cleanly via NOVA_CITY or ipapi.co before querying weather (avoids garbled wttr.in node names like 'Cooria')."""
         try:
-            self._cached_weather = get_live_weather("auto")
+            city = os.getenv("NOVA_CITY", "").strip()
+            if not city:
+                try:
+                    import urllib.request as _urlreq
+
+                    req = _urlreq.Request("https://ipapi.co/json/", headers={"User-Agent": "Nova-Assistant/2.0"})
+                    with _urlreq.urlopen(req, timeout=3.5) as resp:
+                        geo = json.loads(resp.read().decode("utf-8"))
+                    detected = str(geo.get("city") or "").strip()
+                    if detected and detected.lower() not in ("cooria", "unknown", "none"):
+                        city = detected
+                except Exception:
+                    city = ""
+            report = get_live_weather(city if city else "auto")
+            if "cooria" in report.lower() and city:
+                report = re.sub(r"cooria", city, report, flags=re.IGNORECASE)
+            elif "cooria" in report.lower():
+                report = re.sub(r"Weather in Cooria:", "Weather (local):", report, flags=re.IGNORECASE)
+            self._cached_weather = report
         except Exception as exc:
             event_bus.log("WARNING", "nova_server", "Weather refresh failed", exc)
             self._cached_weather = "Weather offline"
@@ -225,7 +252,7 @@ class NovaRuntime:
             return
         self._shutdown_once.set()
 
-        event_bus.log("INFO", "nova_server", "Initiating graceful N.O.V.A. shutdown...")
+        event_bus.log("INFO", "nova_server", "Initiating graceful Nova shutdown...")
         self._telemetry_stop.set()
 
         try:
@@ -243,7 +270,7 @@ class NovaRuntime:
         except Exception as exc:
             print(f"[SHUTDOWN] audio shutdown error: {exc}")
 
-        event_bus.emit("shutdown", {"message": "N.O.V.A. offline. Goodbye, Boss."})
+        event_bus.emit("shutdown", {"message": "Nova offline. Goodbye, Boss."})
 
         if self._uvicorn_server is not None:
             self._uvicorn_server.should_exit = True
@@ -284,12 +311,12 @@ def get_runtime() -> NovaRuntime:
 async def lifespan(app: FastAPI):
     rt = get_runtime()
     rt.set_event_loop(asyncio.get_running_loop())
-    rt.start_background(enable_wake=False)
+    rt.start_background(enable_wake=rt._default_wake)
     yield
     rt.shutdown()
 
 
-app = FastAPI(title="N.O.V.A. Local HUD Backend", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Nova Local HUD Backend", version="2.0.0", lifespan=lifespan)
 
 if UI_DIR.exists():
     app.mount("/ui", StaticFiles(directory=str(UI_DIR)), name="ui")
@@ -476,13 +503,12 @@ def _wait_for_server(host: str, port: int, timeout: float = 10.0) -> bool:
     return False
 
 
-def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = False, enable_wake: bool = False) -> None:
+def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = False, enable_wake: bool = True) -> None:
     chosen_port = port or _find_free_port(8765)
     url = f"http://{host}:{chosen_port}"
 
     rt = get_runtime()
-    if enable_wake:
-        rt.wake.set_wake_enabled(True)
+    rt._default_wake = enable_wake
 
     config = uvicorn.Config(app, host=host, port=chosen_port, log_level="warning", access_log=False)
     server = uvicorn.Server(config)
@@ -587,7 +613,8 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="Port to bind (0 = auto free port starting 8765)")
     parser.add_argument("--browser", action="store_true", help="Open HUD in default browser instead of pywebview")
-    parser.add_argument("--wake", action="store_true", help="Start with continuous wake-word mode enabled")
+    parser.add_argument("--no-wake", action="store_true", help="Start with continuous wake-word mode paused")
+    parser.add_argument("--wake", action="store_true", help="Force continuous wake-word mode enabled (default)")
     parser.add_argument("--test-tts", action="store_true", help="Run TTS synthesis/playback/cleanup smoke test")
     parser.add_argument("--test-mic", action="store_true", help="Run microphone enumeration & STT smoke test")
     parser.add_argument("--test-brain", action="store_true", help="Run Gemini tool-calling brain smoke test")
@@ -597,7 +624,12 @@ def main() -> None:
         code = run_smoke_tests(args.test_tts, args.test_mic, args.test_brain)
         sys.exit(code)
 
-    launch_hud(host=args.host, port=args.port, browser_only=args.browser, enable_wake=args.wake)
+    launch_hud(
+        host=args.host,
+        port=args.port,
+        browser_only=args.browser,
+        enable_wake=(not args.no_wake),
+    )
 
 
 if __name__ == "__main__":

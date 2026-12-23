@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+from audio_engine import transliterate_devanagari_to_roman
 from broadcast_intercom import execute_broadcast
 from flash_briefing import (
     add_schedule_event,
@@ -81,11 +82,12 @@ DEFAULT_MODEL_CHAIN = [
 # Deduplicate preserving order
 MODEL_CHAIN: List[str] = list(dict.fromkeys(DEFAULT_MODEL_CHAIN))
 
-SYSTEM_INSTRUCTION = """You are N.O.V.A. (Neural Operations & Virtual Assistant), a calm, sharp, real-world Jarvis AI running natively on your Boss's Windows desktop.
+SYSTEM_INSTRUCTION = """You are Nova (Neural Operations & Virtual Assistant), a calm, sharp, real-world Jarvis AI running natively on your Boss's Windows desktop. Always refer to yourself as "Nova" (never "N.O.V.A.").
 
 PERSONALITY & LANGUAGE:
 - Address the user naturally as "Boss".
-- Mirror the user's language and tone seamlessly: Hindi -> Hindi/Hinglish, Hinglish -> crisp natural Hinglish (Roman script, easy for en-IN-NeerjaNeural voice to read smoothly), English -> sharp conversational English.
+- CRITICAL SCRIPT RULE: ALL written output (`full_markdown`, `SPOKEN:`, UI messages, logs) MUST strictly use **English / Roman script only** — NEVER write Devanagari / Hindi Unicode script (`देवनागरी`), even if the user speaks Hindi or Hinglish.
+- Mirror the user's tone naturally: Hindi/Hinglish -> crisp Roman-script Hinglish (easy for en-IN-NeerjaNeural voice to read smoothly), English -> sharp conversational English.
 - Give a **direct, concrete answer FIRST**: include exact specifics, numbers, timings, step-by-step logic, stock names/tickers, or working code. Never write vague filler.
 - For gaming/strategy questions (like GTA 5 Lester assassination stocks), give exact mission-by-mission buy-before / sell-at-peak / rival-rebound details, timings in in-game days, and pro tips (save slot before mission, wait until after the main story for max capital).
 - For tech/coding/comparison questions, highlight gotchas, better alternatives, or crisp Markdown tables (Option | Best For | Pros | Cons | Verdict) with a clear recommendation.
@@ -948,9 +950,13 @@ class AgentRouter:
             try:
                 raw_reply, used_model = self._call_gemini_with_fallback(text)
                 clean_reply, spoken_override, suggestions = extract_structured_tail(raw_reply)
+                clean_reply = transliterate_devanagari_to_roman(clean_reply)
+                if spoken_override:
+                    spoken_override = transliterate_devanagari_to_roman(spoken_override)
                 if not suggestions:
                     suggestions = default_suggestions_for(text, clean_reply)
                 spoken = spoken_override or build_spoken_summary(clean_reply)
+                spoken = re.sub(r"\bN\.?\s*O\.?\s*V\.?\s*A\.?(?=\s|$|[,.!?;:])", "Nova", spoken, flags=re.IGNORECASE)
                 tools_used = list(self._current_turn_tools)
 
                 # Auto-push any fenced code blocks to Code Drawer (if not already saved by create_file)
