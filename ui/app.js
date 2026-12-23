@@ -19,7 +19,7 @@
     btnShutdown: $('btn-shutdown'),
     btnBriefing: $('btn-briefing'),
     btnDrawerOpen: $('btn-drawer-open'),
-    micSelect: $('mic-select'),
+    micAutoLabel: $('mic-auto-label'),
     wakeToggle: $('wake-toggle'),
     ttsToggle: $('tts-toggle'),
     weather: $('weather-text'),
@@ -147,24 +147,9 @@
     if (typeof status.wake_enabled === 'boolean') {
       els.wakeToggle.checked = status.wake_enabled;
     }
-  }
-
-  function populateMicrophones(mics, selectedIndex) {
-    els.micSelect.textContent = '';
-    const autoOpt = document.createElement('option');
-    autoOpt.value = '';
-    autoOpt.textContent = 'Auto (System Default)';
-    els.micSelect.appendChild(autoOpt);
-
-    (mics || []).forEach((m) => {
-      const opt = document.createElement('option');
-      opt.value = String(m.index);
-      opt.textContent = `[${m.index}] ${m.name}${m.is_default ? ' (default)' : ''}`;
-      if (selectedIndex !== null && selectedIndex !== undefined && Number(selectedIndex) === Number(m.index)) {
-        opt.selected = true;
-      }
-      els.micSelect.appendChild(opt);
-    });
+    if (els.micAutoLabel && status.active_mic_name) {
+      els.micAutoLabel.textContent = `Mic: ${status.active_mic_name} (Auto)`;
+    }
   }
 
 
@@ -731,24 +716,6 @@
     }
   });
 
-  els.micSelect.addEventListener('change', async () => {
-    const val = els.micSelect.value;
-    const device_index = val === '' ? null : Number(val);
-    try {
-      const resp = await fetch('/api/mics/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ device_index }),
-      });
-      const data = await resp.json();
-      if (!data.ok) {
-        appendLog({ level: 'ERROR', source: 'mic', message: data.error || 'Failed selecting mic' });
-      }
-    } catch (err) {
-      appendLog({ level: 'ERROR', source: 'mic', message: String(err) });
-    }
-  });
-
 
 
 
@@ -757,7 +724,6 @@
       case 'snapshot':
         setHudState(ev.state, ev.state_detail);
         updateTelemetry(ev.status);
-        populateMicrophones(ev.microphones, ev.status?.mic_index);
         els.chatStream.querySelectorAll('.msg').forEach((n) => n.remove());
         (ev.messages || []).forEach(appendMessage);
         els.logList.textContent = '';

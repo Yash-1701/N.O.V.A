@@ -4,6 +4,7 @@ import ctypes
 import datetime
 import io
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -175,6 +176,268 @@ class PCController:
             self._tap_vk(MEDIA_KEY_MAP["vol_up"], times=target // 2)
             return {"ok": True, "level": target, "message": f"Volume set to ~{target}% (fallback keys)."}
         return {"ok": False, "error": "Invalid volume parameters."}
+
+    def _find_browser_hosts_for_keyword(self, keywords: Tuple[str, ...]) -> Tuple[List[str], List[str]]:
+        if gw is None:
+            return [], []
+        matched_titles: List[str] = []
+        browsers: List[str] = []
+        try:
+            for win in gw.getAllWindows():
+                title = (win.title or "").strip()
+                if not title:
+                    continue
+                low = title.lower()
+                if any(kw in low for kw in keywords):
+                    matched_titles.append(title)
+                    if "brave" in low and "brave.exe" not in browsers:
+                        browsers.append("brave.exe")
+                    elif "edge" in low and "msedge.exe" not in browsers:
+                        browsers.append("msedge.exe")
+                    elif "chrome" in low and "chrome.exe" not in browsers:
+                        browsers.append("chrome.exe")
+                    elif "firefox" in low and "firefox.exe" not in browsers:
+                        browsers.append("firefox.exe")
+        except Exception:
+            pass
+        return matched_titles, browsers
+
+    def set_app_volume(
+        self,
+        target: str,
+        *,
+        level: Optional[int] = None,
+        action: str = "set",
+    ) -> Dict[str, Any]:
+        tgt = target.lower().strip()
+        act = action.lower().strip()
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Per-app audio mixer is only supported on Windows."}
+
+        canonical = tgt
+        if "spotify" in tgt:
+            canonical = "spotify"
+            label = "Spotify"
+            proc_matches = ["spotify.exe"]
+            title_keywords: Tuple[str, ...] = ()
+        elif "prime" in tgt:
+            canonical = "prime_video"
+            label = "Prime Video"
+            proc_matches = ["primevideo", "amazonvideo", "applicationframehost.exe"]
+            title_keywords = ("prime video", "amazon prime", "primevideo")
+        elif "youtube" in tgt or tgt == "yt":
+            canonical = "youtube"
+            label = "YouTube"
+            proc_matches = []
+            title_keywords = ("youtube",)
+        else:
+            label = target.strip().title()
+            proc_matches = [tgt]
+            title_keywords = (tgt,)
+
+        matched_titles, browser_procs = self._find_browser_hosts_for_keyword(title_keywords) if title_keywords else ([], [])
+        shared_browser_note = False
+        if canonical in ("youtube", "prime_video"):
+            for bp in browser_procs:
+                if bp not in proc_matches:
+                    proc_matches.append(bp)
+            if not proc_matches:
+                proc_matches = ["brave.exe", "msedge.exe", "chrome.exe", "firefox.exe"]
+            if browser_procs or canonical == "youtube":
+                shared_browser_note = True
+
+        try:
+            import comtypes
+            from pycaw.pycaw import AudioUtilities
+
+            comtypes.CoInitialize()
+            sessions = AudioUtilities.GetAllSessions()
+            matched_sessions = []
+            for sess in sessions:
+                proc = getattr(sess, "Process", None)
+                if proc is None:
+                    continue
+                try:
+                    pname = proc.name().lower()
+                except Exception:
+                    continue
+                if any(pm in pname for pm in proc_matches):
+                    if pname == "applicationframehost.exe" and canonical == "prime_video":
+                        if not matched_titles:
+                            continue
+                    matched_sessions.append((pname, sess))
+
+            if not matched_sessions:
+                if canonical == "youtube" and act in ("mute", "unmute") and matched_titles:
+                    return {
+                        "ok": False,
+                        "target": canonical,
+                        "error": f"No active OS audio session found for {label} yet; make sure the video is playing.",
+                        "message": f"No active OS audio session found for {label} yet; make sure the video is playing.",
+                    }
+                return {
+                    "ok": False,
+                    "target": canonical,
+                    "error": f"No active audio session found for {label}. Open {label} and start playback first.",
+                    "message": f"No active audio session found for {label}. Open {label} and start playback first.",
+                }
+
+            applied_procs: List[str] = []
+            for pname, sess in matched_sessions:
+                vol_iface = sess.SimpleAudioVolume
+                if act == "mute":
+                    vol_iface.SetMute(1, None)
+                elif act == "unmute":
+                    vol_iface.SetMute(0, None)
+                elif act == "toggle_mute":
+                    cur = bool(vol_iface.GetMute())
+                    vol_iface.SetMute(0 if cur else 1, None)
+                elif act == "get":
+                    lvl = round(vol_iface.GetMasterVolume() * 100)
+                    muted = bool(vol_iface.GetMute())
+                    return {
+                        "ok": True,
+                        "target": canonical,
+                        "process": pname,
+                        "level": lvl,
+                        "muted": muted,
+                        "message": f"{label} volume is {lvl}% ({'muted' if muted else 'unmuted'}).",
+                    }
+                elif level is not None:
+                    clamped = max(0, min(100, int(level)))
+                    vol_iface.SetMasterVolume(clamped / 100.0, None)
+                    if clamped > 0:
+                        vol_iface.SetMute(0, None)
+                if pname not in applied_procs:
+                    applied_procs.append(pname)
+
+            browser_used = any(p in ("brave.exe", "msedge.exe", "chrome.exe", "firefox.exe") for p in applied_procs)
+            note = ""
+            if browser_used and shared_browser_note:
+                note = f" (Note: OS mixer controls the whole browser process {', '.join(applied_procs)}, so other tabs in that browser share this audio level.)"
+
+            if act == "mute":
+                msg = f"Muted {label} audio via {', '.join(applied_procs)}.{note}"
+            elif act == "unmute":
+                msg = f"Unmuted {label} audio via {', '.join(applied_procs)}.{note}"
+            elif act == "toggle_mute":
+                msg = f"Toggled mute on {label} via {', '.join(applied_procs)}.{note}"
+            else:
+                clamped = max(0, min(100, int(level or 0)))
+                msg = f"{label} volume set to {clamped}% via {', '.join(applied_procs)}.{note}"
+
+            return {
+                "ok": True,
+                "target": canonical,
+                "processes": applied_procs,
+                "shared_browser_session": bool(browser_used and shared_browser_note),
+                "level": max(0, min(100, int(level))) if level is not None else None,
+                "action": act,
+                "message": msg,
+            }
+        except Exception as exc:
+            event_bus.log("ERROR", "pc_controller", f"Per-app audio control failed for {label}", exc)
+            return {"ok": False, "target": canonical, "error": str(exc), "message": f"Failed controlling {label} audio: {exc}"}
+
+    def set_wifi(self, action: str = "toggle") -> Dict[str, Any]:
+        act = action.lower().strip()
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Wi-Fi control is only supported on Windows."}
+        try:
+            ps_get = (
+                "Get-NetAdapter | Where-Object { "
+                "($_.Name -match 'Wi-?Fi|Wireless' -or $_.InterfaceDescription -match 'Wi-?Fi|Wireless|802\\.11') "
+                "-and $_.Status -ne 'Not Present' } | Select-Object -First 1 Name,Status | ConvertTo-Json -Compress"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_get],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            import json as _json
+
+            raw = (proc.stdout or "").strip()
+            if not raw:
+                return {"ok": False, "error": "No active Wi-Fi adapter detected.", "message": "No active Wi-Fi adapter detected."}
+            adapter = _json.loads(raw)
+            name = str(adapter.get("Name") or "Wi-Fi")
+            status = str(adapter.get("Status") or "").strip().lower()
+            is_on = status in ("up", "connected", "enabled")
+
+            if act == "status":
+                return {"ok": True, "adapter": name, "enabled": is_on, "message": f"Wi-Fi ({name}) is currently {'ON' if is_on else 'OFF'}."}
+
+            if act == "toggle":
+                desired_on = not is_on
+            elif act in ("on", "enable"):
+                desired_on = True
+            elif act in ("off", "disable"):
+                desired_on = False
+            else:
+                return {"ok": False, "error": f"Unknown Wi-Fi action: {action}"}
+
+            cmdlet = "Enable-NetAdapter" if desired_on else "Disable-NetAdapter"
+            ps_set = f"{cmdlet} -Name '{name.replace(chr(39), '')}' -Confirm:$false -ErrorAction Stop"
+            set_proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_set],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if set_proc.returncode == 0:
+                state_txt = "ON" if desired_on else "OFF"
+                return {"ok": True, "adapter": name, "enabled": desired_on, "message": f"Wi-Fi ({name}) turned {state_txt}."}
+
+            err_txt = (set_proc.stderr or set_proc.stdout or "").strip()
+            if any(tok in err_txt.lower() for tok in ("access is denied", "permission", "elevation", "administrator")):
+                return {
+                    "ok": False,
+                    "requires_admin": True,
+                    "adapter": name,
+                    "error": "Administrator permission is required to toggle the Wi-Fi adapter.",
+                    "message": f"Boss, toggling Wi-Fi ({name}) requires Administrator privileges. Run Nova as Administrator to switch it directly.",
+                }
+            return {"ok": False, "adapter": name, "error": err_txt, "message": f"Could not toggle Wi-Fi ({name}): {err_txt[:160]}"}
+        except Exception as exc:
+            event_bus.log("ERROR", "pc_controller", "Wi-Fi control failed", exc)
+            return {"ok": False, "error": str(exc), "message": f"Wi-Fi control failed: {exc}"}
+
+    def set_flight_mode(self, action: str = "toggle") -> Dict[str, Any]:
+        act = action.lower().strip()
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Flight mode control is only supported on Windows."}
+        try:
+            ps_radio = (
+                "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+                "$null = [Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType=WindowsRuntime]; "
+                "$op = [Windows.Devices.Radios.Radio]::GetRadiosAsync(); "
+                "Write-Output 'WINRT_OK'"
+            )
+            probe = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_radio],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            target_label = "Flight mode" if act == "toggle" else f"Flight mode ({act})"
+            subprocess.Popen(["cmd", "/c", "start", "ms-settings:network-airplanemode"], creationflags=subprocess.CREATE_NO_WINDOW)
+            return {
+                "ok": False,
+                "manual_confirmation_required": True,
+                "winrt_available": "WINRT_OK" in (probe.stdout or ""),
+                "action": act,
+                "message": (
+                    f"Windows blocks direct programmatic {target_label} switching without OS confirmation. "
+                    "I opened Airplane Mode settings so you can flip it in one click, Boss."
+                ),
+            }
+        except Exception as exc:
+            event_bus.log("ERROR", "pc_controller", "Flight mode control failed", exc)
+            return {"ok": False, "error": str(exc), "message": f"Could not open Flight mode settings: {exc}"}
 
     def set_brightness(self, level: Optional[int] = None, action: str = "set", step: int = 15) -> Dict[str, Any]:
         if sbc is None:

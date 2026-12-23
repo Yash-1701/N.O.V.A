@@ -325,7 +325,7 @@ def parse_media_request(text: str) -> Optional[MediaRequest]:
         return None
 
     m_hp_tail = re.match(
-        rf"^(?P<title>.+?)\s+(?:chala|chalao|laga|lagao|baja|bajao|dikha|dikhao|khol|kholo)\s+(?P<plat>{_PLATFORM_ALT})\s+(?:pe|par|per|p|mein|me|main)$",
+        rf"^(?P<title>.+?)\s+(?:chala|chalao|laga|lagao|baja|bajao|dikha|dikhao|khol|kholo|play\s*karo|play\s*kar|open\s*karo|open\s*kar|start\s*karo|start\s*kar)\s+(?P<plat>{_PLATFORM_ALT})\s+(?:pe|par|per|p|mein|me|main)$",
         low,
         flags=re.IGNORECASE,
     )
@@ -585,7 +585,11 @@ def open_media(
 
     app_check: Optional[Dict[str, Any]] = None
     if check_app and canon_platform in ("prime_video", "netflix", "jiohotstar"):
-        app_check = media_controller.check_platform_installed(canon_platform)
+        try:
+            app_check = media_controller.check_platform_installed(canon_platform)
+        except Exception as exc:
+            event_bus.log("INFO", "media_router", f"Local app check fallback for {canon_platform}: {exc}")
+            app_check = {"installed": False, "display_name": display_name, "method": "error"}
 
     if clean_title:
         if canon_platform == "spotify" and eff_kind in ("playlist", "artist_playlist"):

@@ -13,7 +13,7 @@ import time
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import uvicorn
 from dotenv import load_dotenv
@@ -21,6 +21,31 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+_WS_CLOSE_LIST: List[type] = [WebSocketDisconnect, RuntimeError, ConnectionResetError, BrokenPipeError, OSError]
+try:
+    from websockets import exceptions as _ws_exc
+
+    for _exc_name in ("InvalidState", "ConnectionClosed", "ConnectionClosedOK", "ConnectionClosedError"):
+        _exc_cls = getattr(_ws_exc, _exc_name, None)
+        if isinstance(_exc_cls, type) and issubclass(_exc_cls, BaseException):
+            _WS_CLOSE_LIST.append(_exc_cls)
+except Exception:
+    pass
+_WS_CLOSE_EXCEPTIONS: Tuple[type, ...] = tuple(_WS_CLOSE_LIST)
+
+async def _safe_ws_send_text(ws: WebSocket, payload: str) -> bool:
+    try:
+        await ws.send_text(payload)
+        return True
+    except _WS_CLOSE_EXCEPTIONS:
+        return False
+
+async def _safe_ws_close(ws: WebSocket, code: int = 1000) -> None:
+    try:
+        await ws.close(code=code)
+    except _WS_CLOSE_EXCEPTIONS:
+        pass
 
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
@@ -70,8 +95,11 @@ class NovaRuntime:
             on_shutdown=self.request_shutdown,
         )
         self._ws_clients: Set[WebSocket] = set()
+        self._ws_lock = threading.Lock()
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._shutdown_lock = threading.Lock()
         self._shutdown_once = threading.Event()
+        self._shutdown_requested = threading.Event()
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._webview_window: Any = None
         self._telemetry_stop = threading.Event()
@@ -114,21 +142,38 @@ class NovaRuntime:
         self._ws_loop = loop
 
     def _on_bus_event(self, event: Dict[str, Any]) -> None:
-        loop = self._ws_loop
-        if not loop or loop.is_closed() or not self._ws_clients:
+        if self._shutdown_once.is_set() and event.get("type") != "shutdown":
             return
+        loop = self._ws_loop
+        if not loop or loop.is_closed():
+            return
+        with self._ws_lock:
+            if not self._ws_clients:
+                return
         payload = json.dumps(event, default=str)
-        asyncio.run_coroutine_threadsafe(self._broadcast_raw(payload), loop)
+        try:
+            asyncio.run_coroutine_threadsafe(self._broadcast_raw(payload), loop)
+        except RuntimeError:
+            pass
 
     async def _broadcast_raw(self, payload: str) -> None:
+        with self._ws_lock:
+            clients = list(self._ws_clients)
         dead: List[WebSocket] = []
-        for ws in list(self._ws_clients):
-            try:
-                await ws.send_text(payload)
-            except Exception:
+        for ws in clients:
+            if not await _safe_ws_send_text(ws, payload):
                 dead.append(ws)
-        for ws in dead:
-            self._ws_clients.discard(ws)
+        if dead:
+            with self._ws_lock:
+                for ws in dead:
+                    self._ws_clients.discard(ws)
+
+    async def _close_all_ws(self, code: int = 1001) -> None:
+        with self._ws_lock:
+            clients = list(self._ws_clients)
+            self._ws_clients.clear()
+        for ws in clients:
+            await _safe_ws_close(ws, code=code)
 
     def _is_duplicate_request(self, text: str) -> bool:
         key = re.sub(r"\s+", " ", text.lower()).strip()
@@ -185,6 +230,7 @@ class NovaRuntime:
             "language": self.audio.get_language_state(),
             "speaking": self.audio.is_speaking(),
             "paused": self.audio.is_paused(),
+            "active_mic_name": self.wake.current_mic_name,
             "mic_index": self.audio.selected_mic_index,
             "tts_voice": self.audio.voice,
             "weather": self._cached_weather,
@@ -251,12 +297,21 @@ class NovaRuntime:
         return {"ok": False, "error": f"Unknown confirmation action: {action}"}
 
     def shutdown(self) -> None:
-        if self._shutdown_once.is_set():
-            return
-        self._shutdown_once.set()
+        with self._shutdown_lock:
+            if self._shutdown_once.is_set():
+                return
+            self._shutdown_once.set()
 
         event_bus.log("INFO", "nova_server", "Initiating graceful Nova shutdown...")
         self._telemetry_stop.set()
+
+        loop = self._ws_loop
+        if loop and not loop.is_closed():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._close_all_ws(1001), loop)
+                fut.result(timeout=1.5)
+            except Exception:
+                pass
 
         try:
             self.wake.stop()
@@ -273,12 +328,17 @@ class NovaRuntime:
         except Exception as exc:
             print(f"[SHUTDOWN] audio shutdown error: {exc}")
 
-        event_bus.emit("shutdown", {"message": "Nova offline. Goodbye, Boss."})
-
-        if self._uvicorn_server is not None:
-            self._uvicorn_server.should_exit = True
+        with self._shutdown_lock:
+            srv = self._uvicorn_server
+            if srv is not None:
+                srv.should_exit = True
 
     def request_shutdown(self) -> None:
+        with self._shutdown_lock:
+            if self._shutdown_requested.is_set() or self._shutdown_once.is_set():
+                return
+            self._shutdown_requested.set()
+
         def _teardown() -> None:
             try:
                 if not self._shutdown_once.is_set():
@@ -419,22 +479,31 @@ async def api_shutdown():
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    await ws.accept()
     rt = get_runtime()
-    rt._ws_clients.add(ws)
+    try:
+        await ws.accept()
+    except _WS_CLOSE_EXCEPTIONS:
+        return
+    with rt._ws_lock:
+        rt._ws_clients.add(ws)
     try:
         snap = event_bus.get_snapshot()
         snap["type"] = "snapshot"
         snap["status"] = rt.build_status_snapshot()
         snap["microphones"] = rt.audio.list_microphones()
-        await ws.send_text(json.dumps(snap, default=str))
+        if not await _safe_ws_send_text(ws, json.dumps(snap, default=str)):
+            return
 
-        while True:
-            raw = await ws.receive_text()
+        while not rt._shutdown_once.is_set():
+            try:
+                raw = await ws.receive_text()
+            except _WS_CLOSE_EXCEPTIONS:
+                break
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
-                await ws.send_text(json.dumps({"type": "log", "level": "ERROR", "source": "ws", "message": "Invalid JSON"}))
+                if not await _safe_ws_send_text(ws, json.dumps({"type": "log", "level": "ERROR", "source": "ws", "message": "Invalid JSON"})):
+                    break
                 continue
 
             mtype = msg.get("type")
@@ -451,19 +520,24 @@ async def websocket_endpoint(ws: WebSocket):
             elif mtype == "talk":
                 rt.wake.trigger_push_to_talk()
             elif mtype == "stop_speaking":
-                rt.audio.stop_speaking()
+                rt.audio.stop()
             elif mtype == "wake_mode":
                 rt.wake.set_wake_enabled(bool(msg.get("enabled", False)))
             elif mtype == "ping":
-                await ws.send_text(json.dumps({"type": "pong"}))
+                if not await _safe_ws_send_text(ws, json.dumps({"type": "pong"})):
+                    break
             elif mtype == "shutdown":
                 rt.request_shutdown()
-    except WebSocketDisconnect:
+                break
+    except _WS_CLOSE_EXCEPTIONS:
         pass
     except Exception as exc:
-        event_bus.log("WARNING", "ws", "WebSocket error", exc)
+        if not rt._shutdown_once.is_set():
+            event_bus.log("WARNING", "ws", "WebSocket error", exc)
     finally:
-        rt._ws_clients.discard(ws)
+        with rt._ws_lock:
+            rt._ws_clients.discard(ws)
+        await _safe_ws_close(ws, code=1000)
 
 def _find_free_port(preferred: int = 8765) -> int:
     for port in (preferred, *range(8766, 8790)):

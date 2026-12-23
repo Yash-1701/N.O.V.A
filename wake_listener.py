@@ -4,7 +4,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import speech_recognition as sr
 
@@ -164,7 +164,43 @@ class WakeListener:
         self._ptt_event = threading.Event()
         self._session_lock = threading.Lock()
         self._session_expires_at: float = 0.0
+        self._last_default_mic_name: str = ""
+        self._last_mic_probe_ts: float = 0.0
         self._thread: Optional[threading.Thread] = None
+
+    @property
+    def current_mic_name(self) -> str:
+        return self._last_default_mic_name or "Windows Default"
+
+    def _query_default_mic_name(self, force: bool = False) -> Tuple[Optional[int], str]:
+        now = time.monotonic()
+        if not force and self._last_default_mic_name and (now - self._last_mic_probe_ts) < 5.0:
+            return None, self._last_default_mic_name
+        self._last_mic_probe_ts = now
+        try:
+            import pyaudiowpatch as _pa_mod
+
+            with self.audio._pa_lock:
+                pa = _pa_mod.PyAudio()
+                try:
+                    info = pa.get_default_input_device_info()
+                    idx = int(info.get("index")) if info.get("index") is not None else None
+                    name = str(info.get("name") or f"Device {idx}").strip()
+                finally:
+                    pa.terminate()
+            if self._last_default_mic_name and name != self._last_default_mic_name:
+                event_bus.log(
+                    "INFO",
+                    "wake_listener",
+                    f"Windows default microphone switched: '{self._last_default_mic_name}' -> '{name}'.",
+                )
+                self.audio._mic_cache = None
+                self.audio._mic_cache_ts = 0.0
+                self.audio.selected_mic_index = None
+            self._last_default_mic_name = name
+            return idx, name
+        except Exception:
+            return None, self._last_default_mic_name or "Windows Default"
 
     @property
     def wake_enabled(self) -> bool:
@@ -237,16 +273,9 @@ class WakeListener:
         if self._thread and self._thread.is_alive():
             return
 
-        mics = self.audio.list_microphones()
-        active_idx = self.audio.selected_mic_index
-        active_desc = "auto-default"
-        if active_idx is not None:
-            match = next((m for m in mics if m["index"] == active_idx), None)
-            active_desc = f"[{active_idx}] {match['name']}" if match else f"[{active_idx}]"
-        else:
-            default_mic = next((m for m in mics if m.get("is_default")), None)
-            if default_mic:
-                active_desc = f"default [{default_mic['index']}] {default_mic['name']}"
+        self.audio.selected_mic_index = None
+        def_idx, def_name = self._query_default_mic_name(force=True)
+        active_desc = f"default [{def_idx}] {def_name}" if def_idx is not None else def_name
 
         self._stop_event.clear()
         self._thread = threading.Thread(
@@ -330,7 +359,13 @@ class WakeListener:
             if emit_state:
                 event_bus.set_state("listening", "Listening...")
 
-            for mic_idx in self.audio._candidate_mic_indices():
+            self._query_default_mic_name(force=False)
+            candidates = [None]
+            for c_idx in self.audio._candidate_mic_indices():
+                if c_idx is not None and c_idx not in candidates:
+                    candidates.append(c_idx)
+
+            for mic_idx in candidates:
                 if self._stop_event.is_set() or self.audio._shutdown_event.is_set():
                     return {"ok": False, "text": "", "language": "", "error": "cancelled"}
                 try:
@@ -355,7 +390,14 @@ class WakeListener:
                     return {"ok": False, "text": "", "language": "", "error": "timeout"}
                 except Exception as exc:
                     last_err = f"mic({mic_idx}): {exc}"
-                    event_bus.log("WARNING", "wake_listener", f"Mic attempt {mic_idx} failed, trying fallback", exc)
+                    old_name = self._last_default_mic_name
+                    _, new_name = self._query_default_mic_name(force=True)
+                    self.audio._mic_cache = None
+                    self.audio._mic_cache_ts = 0.0
+                    if old_name != new_name:
+                        event_bus.log("INFO", "wake_listener", f"Input stream reset; switched to '{new_name}'.")
+                    else:
+                        event_bus.log("INFO", "wake_listener", f"Audio stream disconnected on {mic_idx or 'default'}; re-querying Windows default input.")
                     continue
 
             if audio is None:

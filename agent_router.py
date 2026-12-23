@@ -420,17 +420,21 @@ class AgentRouter:
             return intro
 
         def open_media(title: str, platform: str = "", media_type: str = "", media_kind: str = "", sort_by_date: bool = False) -> str:
-            plat_arg = platform.strip() or None
-            type_arg = media_type.strip() or None
-            kind_arg = media_kind.strip() or None
-            res = route_open_media(
-                title=title,
-                platform=plat_arg,
-                media_type=type_arg,
-                media_kind=kind_arg,
-                sort_by_date=bool(sort_by_date),
-                lookup_fn=router.lookup_india_ott_platform,
-            )
+            try:
+                plat_arg = platform.strip() or None
+                type_arg = media_type.strip() or None
+                kind_arg = media_kind.strip() or None
+                res = route_open_media(
+                    title=title,
+                    platform=plat_arg,
+                    media_type=type_arg,
+                    media_kind=kind_arg,
+                    sort_by_date=bool(sort_by_date),
+                    lookup_fn=router.lookup_india_ott_platform,
+                )
+            except Exception as exc:
+                event_bus.log("ERROR", "agent_router", f"open_media tool error for '{title}'", exc)
+                res = {"ok": False, "error": str(exc), "message": f"Could not open {title}: {exc}"}
             router._record_tool(
                 "open_media",
                 "ok" if res.get("ok") else "warn",
@@ -468,6 +472,22 @@ class AgentRouter:
             lvl = None if level < 0 else level
             res = pc_controller.set_volume(level=lvl, action=action)
             router._record_tool("pc_volume", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def pc_app_volume(target: str, action: str = "set", level: int = -1) -> str:
+            lvl = None if level < 0 else level
+            res = pc_controller.set_app_volume(target=target, level=lvl, action=action)
+            router._record_tool("pc_app_volume", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def pc_wifi(action: str = "toggle") -> str:
+            res = pc_controller.set_wifi(action=action)
+            router._record_tool("pc_wifi", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def pc_flight_mode(action: str = "toggle") -> str:
+            res = pc_controller.set_flight_mode(action=action)
+            router._record_tool("pc_flight_mode", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def pc_brightness(action: str = "get", level: int = -1) -> str:
@@ -626,6 +646,9 @@ class AgentRouter:
             pc_close_app,
             pc_focus_window,
             pc_volume,
+            pc_app_volume,
+            pc_wifi,
+            pc_flight_mode,
             pc_brightness,
             pc_media_key,
             pc_screenshot,
@@ -763,6 +786,107 @@ class AgentRouter:
                 event_bus.log("WARNING", "agent_router", f"OTT lookup via {model_name} failed", exc)
                 continue
         return None
+
+    def try_fast_system_dispatch(
+        self,
+        text: str,
+        *,
+        source: str = "chat",
+        speak_reply: bool = True,
+        dry_run: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        low = re.sub(r"\s+", " ", text.lower()).strip(" .!?")
+        if not low:
+            return None
+
+        tool_name = ""
+        res: Optional[Dict[str, Any]] = None
+
+        m_wifi = re.match(r"^(?:please\s+)?(?P<act>toggle|turn\s+on|turn\s+off|enable|disable|check)\s+wi-?fi$", low)
+        if m_wifi or low in ("wifi on", "wifi off", "wifi status", "toggle wifi"):
+            raw_act = (m_wifi.group("act") if m_wifi else low.replace("wifi", "")).strip()
+            act_map = {"turn on": "on", "enable": "on", "on": "on", "turn off": "off", "disable": "off", "off": "off", "check": "status", "status": "status", "toggle": "toggle"}
+            act = act_map.get(raw_act, "toggle")
+            tool_name = "pc_wifi"
+            res = {"ok": True, "message": f"[dry_run] Wi-Fi -> {act}", "action": act} if dry_run else pc_controller.set_wifi(act)
+
+        if res is None:
+            m_fm = re.match(r"^(?:please\s+)?(?P<act>toggle|turn\s+on|turn\s+off|enable|disable)\s+(?:flight|airplane)\s+mode$", low)
+            if m_fm or low in ("flight mode on", "flight mode off", "airplane mode on", "airplane mode off", "flight mode", "airplane mode"):
+                raw_act = (m_fm.group("act") if m_fm else ("on" if " on" in low else "off" if " off" in low else "toggle")).strip()
+                act_map = {"turn on": "on", "enable": "on", "on": "on", "turn off": "off", "disable": "off", "off": "off", "toggle": "toggle"}
+                act = act_map.get(raw_act, "toggle")
+                tool_name = "pc_flight_mode"
+                res = {"ok": True, "message": f"[dry_run] Flight mode -> {act}", "action": act} if dry_run else pc_controller.set_flight_mode(act)
+
+        if res is None:
+            m_mute_src = re.search(r"\b(?P<act>unmute|mute)\b.*\b(?P<tgt>youtube|yt|prime\s+video|amazon\s+prime|prime|spotify)\b", low)
+            if m_mute_src:
+                act = m_mute_src.group("act")
+                tgt = m_mute_src.group("tgt")
+                tool_name = "pc_app_volume"
+                res = {"ok": True, "message": f"[dry_run] {act} {tgt}", "target": tgt, "action": act} if dry_run else pc_controller.set_app_volume(tgt, action=act)
+
+        if res is None:
+            m_app_vol = (
+                re.search(r"\b(?P<tgt>spotify|prime\s+video|amazon\s+prime|prime|youtube|yt)\s+volume(?:\s+to)?\s+(?P<lvl>\d{1,3})\b", low)
+                or re.search(r"\bset\s+(?:the\s+)?(?P<tgt>spotify|prime\s+video|amazon\s+prime|prime|youtube|yt)\s+volume(?:\s+to)?\s+(?P<lvl>\d{1,3})\b", low)
+            )
+            if m_app_vol:
+                tgt = m_app_vol.group("tgt")
+                lvl = max(0, min(100, int(m_app_vol.group("lvl"))))
+                tool_name = "pc_app_volume"
+                res = {"ok": True, "message": f"[dry_run] {tgt} volume -> {lvl}%", "target": tgt, "level": lvl} if dry_run else pc_controller.set_app_volume(tgt, level=lvl, action="set")
+
+        if res is None:
+            if low in ("mute laptop", "mute pc", "mute system", "mute audio", "mute"):
+                tool_name = "pc_volume"
+                res = {"ok": True, "message": "[dry_run] mute master"} if dry_run else pc_controller.set_volume(action="mute")
+            elif low in ("unmute laptop", "unmute pc", "unmute system", "unmute audio", "unmute"):
+                tool_name = "pc_volume"
+                res = {"ok": True, "message": "[dry_run] unmute master"} if dry_run else pc_controller.set_volume(action="unmute")
+            else:
+                m_vol = re.match(r"^(?:set\s+(?:the\s+)?)?(?:master\s+|system\s+|laptop\s+)?volume(?:\s+to)?\s+(?P<lvl>\d{1,3})\s*%?$", low)
+                if m_vol:
+                    lvl = max(0, min(100, int(m_vol.group("lvl"))))
+                    tool_name = "pc_volume"
+                    res = {"ok": True, "message": f"[dry_run] master volume -> {lvl}%", "level": lvl} if dry_run else pc_controller.set_volume(level=lvl, action="set")
+
+        if res is None:
+            return None
+
+        reply = res.get("message") or res.get("error") or "Done, Boss."
+        status = "ok" if res.get("ok") else "warn"
+        action_entry = {"name": tool_name, "status": status, "summary": reply[:160]}
+        event_bus.emit_tool(tool_name, status, reply[:160])
+        self._history_turns.append((text, reply))
+        msg = event_bus.emit_message(
+            "assistant",
+            reply,
+            spoken_text=reply,
+            tools=[action_entry],
+            suggestions=["Check system stats", "Set volume to 50"],
+            model="pc_controller",
+            source=source,
+        )
+        if speak_reply and self.speak_fn and not dry_run:
+            self.speak_fn(reply, interrupt=True)
+        else:
+            event_bus.set_state("idle", "Standing by")
+
+        return {
+            "ok": bool(res.get("ok")),
+            "exit": False,
+            "spoken_summary": reply,
+            "full_markdown": reply,
+            "reply": reply,
+            "model": "pc_controller",
+            "tools": [action_entry],
+            "actions": [action_entry],
+            "result": res,
+            "suggestions": ["Check system stats", "Set volume to 50"],
+            "message": msg,
+        }
 
     def try_fast_media_dispatch(
         self,
@@ -968,6 +1092,15 @@ class AgentRouter:
                     "tools": action,
                     "message": msg,
                 }
+
+            fast_sys = self.try_fast_system_dispatch(
+                text,
+                source=source,
+                speak_reply=speak_reply,
+                dry_run=dry_run_media,
+            )
+            if fast_sys is not None:
+                return fast_sys
 
             fast_media = self.try_fast_media_dispatch(
                 text,

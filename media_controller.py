@@ -477,18 +477,28 @@ class MediaController:
             if not ok:
                 webbrowser.open(web_url)
                 ok = True
+            triggered = False
+            if ok and act == "play":
+                triggered = self._trigger_spotify_desktop_playback()
             label = "playlist" if want_playlist else "track"
+            if triggered:
+                msg = (
+                    f"Opened Spotify desktop for {label} '{search_term}' and sent best-effort play trigger "
+                    "(configure SPOTIPY_* in .env for direct API autoplay)."
+                )
+            else:
+                msg = (
+                    f"Opened Spotify {label} search for '{search_term}' "
+                    "(configure SPOTIPY_* in .env for direct API autoplay)."
+                )
             return {
                 "ok": ok,
-                "mode": "fallback_uri",
+                "mode": "fallback_uri_triggered" if triggered else "fallback_uri",
                 "media_kind": kind,
                 "uri": uri,
                 "web_url": web_url,
-                "message": (
-                    f"Opened Spotify {label} search for '{search_term}'."
-                    if ok
-                    else f"Could not launch Spotify for '{search_term}'."
-                ),
+                "autoplay_triggered": triggered,
+                "message": msg,
             }
 
         if act == "status":
@@ -506,6 +516,39 @@ class MediaController:
             }
 
         return {"ok": False, "mode": "fallback", "message": f"Unsupported Spotify action: {action}"}
+
+    def _trigger_spotify_desktop_playback(self, delay_s: float = 2.0) -> bool:
+        try:
+            time.sleep(delay_s)
+            try:
+                import pygetwindow as _gw
+
+                wins = [w for w in _gw.getAllWindows() if "spotify" in (w.title or "").lower()]
+                if wins:
+                    win = wins[0]
+                    if win.isMinimized:
+                        win.restore()
+                    win.activate()
+                    time.sleep(0.35)
+            except Exception:
+                pass
+            try:
+                import pyautogui as _pg
+
+                _pg.press("enter")
+                time.sleep(0.4)
+            except Exception:
+                pass
+            _tap_vk(VK_MEDIA_PLAY_PAUSE)
+            return True
+        except Exception as exc:
+            event_bus.log("INFO", "media_controller", f"Best-effort Spotify play trigger skipped: {exc}")
+            return False
+
+    def set_spotify_volume_local(self, level: int) -> Dict[str, Any]:
+        from pc_controller import pc_controller
+
+        return pc_controller.set_app_volume("spotify", level=level, action="set")
 
     def _youtube_search_api(self, query: str, max_results: int = 3, sort_by_date: bool = False) -> List[Dict[str, Any]]:
         api_key = os.getenv("YOUTUBE_API_KEY", "").strip()
