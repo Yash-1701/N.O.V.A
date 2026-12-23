@@ -1,0 +1,38 @@
+# Core AI & Backend
+google-genai>=2.22.0
+python-dotenv>=1.2.3
+fastapi>=0.168.0
+uvicorn[standard]>=0.58.0
+pydantic>=2.9.0
+websockets>=13.0
+
+# Desktop HUD Shell (browser fallback works without it)
+pywebview>=6.2.1
+
+# Voice Engine (Hinglish TTS & STT)
+edge-tts>=7.3.1
+pygame-ce>=2.5.8
+pyttsx3>=2.99
+SpeechRecognition>=3.17.0
+PyAudioWPatch>=0.2.12.8
+
+# Media (Spotify & YouTube)
+spotipy>=2.26.0
+yt-dlp>=2026.12.12
+
+# Windows PC Control & Telemetry
+pycaw>=20260927
+comtypes>=1.4.8
+screen-brightness-control>=0.27.2
+AppOpener>=1.7
+PyAutoGUI>=0.9.54
+PyGetWindow>=0.0.9
+pyperclip>=1.11.0
+psutil>=7.2.2
+Send2Trash>=2.1.0
+pywin32>=312
+
+# Existing Optional / Camera / Utility Modules
+opencv-python>=5.0.0
+numpy>=2.5.0
+requests>=2.34.2

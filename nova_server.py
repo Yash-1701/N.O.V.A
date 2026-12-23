@@ -1,0 +1,604 @@
+"""N.O.V.A. Local FastAPI + WebSocket Backend, Desktop HUD Launcher & CLI Smoke Tests."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import webbrowser
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+# Pin working directory so preserved SQLite/JSON modules always resolve inside NOVA
+BASE_DIR = Path(__file__).resolve().parent
+os.chdir(BASE_DIR)
+load_dotenv(BASE_DIR / ".env")
+
+from agent_router import AgentRouter, save_code_to_workspace, search_memories_db
+from audio_engine import AudioEngine
+from flash_briefing import get_live_weather, load_schedule
+from media_controller import media_controller
+from nova_events import event_bus
+from pc_controller import pc_controller
+from smart_home_controller import smart_home_controller
+from timer_reminder_engine import reminder_engine
+from wake_listener import WakeListener
+
+UI_DIR = BASE_DIR / "ui"
+
+
+# ------------------------------------------------------------------
+# Request schemas
+# ------------------------------------------------------------------
+class ChatRequest(BaseModel):
+    text: str
+    speak: bool = True
+
+
+class WakeModeRequest(BaseModel):
+    enabled: bool
+
+
+class MicSelectRequest(BaseModel):
+    device_index: Optional[int] = None
+
+
+class SaveCodeRequest(BaseModel):
+    path: str
+    content: str
+
+
+class ConfirmRequest(BaseModel):
+    confirm_id: str
+    approved: bool
+
+
+class SmartHomeRequest(BaseModel):
+    command: str
+
+
+# ------------------------------------------------------------------
+# Runtime Coordinator
+# ------------------------------------------------------------------
+class NovaRuntime:
+    """Owns background subsystems, WebSocket fan-out, and graceful teardown."""
+
+    def __init__(self) -> None:
+        self.audio = AudioEngine()
+        self.agent = AgentRouter(speak_fn=self.audio.speak)
+        self.wake = WakeListener(
+            audio_engine=self.audio,
+            on_command=self._on_voice_command,
+            on_shutdown=self.request_shutdown,
+        )
+        self._ws_clients: Set[WebSocket] = set()
+        self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._shutdown_once = threading.Event()
+        self._uvicorn_server: Optional[uvicorn.Server] = None
+        self._webview_window: Any = None
+        self._telemetry_stop = threading.Event()
+        self._telemetry_thread: Optional[threading.Thread] = None
+        self._cached_weather: str = "Syncing weather..."
+        self._last_weather_fetch: float = 0.0
+        self._started = False
+
+        # Hook existing timer/reminder daemon to our isolated TTS worker
+        reminder_engine.set_speech_callback(lambda msg: self.audio.speak(msg, save=False))
+        event_bus.subscribe(self._on_bus_event)
+
+    def start_background(self, enable_wake: bool = False) -> None:
+        if self._started:
+            return
+        self._started = True
+        try:
+            reminder_engine.start()
+        except Exception as exc:
+            event_bus.log("ERROR", "nova_server", "Failed starting reminder engine", exc)
+
+        self.wake.start(enable_wake=enable_wake)
+
+        self._telemetry_stop.clear()
+        self._telemetry_thread = threading.Thread(
+            target=self._telemetry_loop,
+            daemon=True,
+            name="NOVA_Telemetry",
+        )
+        self._telemetry_thread.start()
+
+        event_bus.log("INFO", "nova_server", "All N.O.V.A. subsystems online.")
+        event_bus.set_state("idle", "Standing by")
+
+    def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._ws_loop = loop
+
+    def _on_bus_event(self, event: Dict[str, Any]) -> None:
+        loop = self._ws_loop
+        if not loop or loop.is_closed() or not self._ws_clients:
+            return
+        payload = json.dumps(event, default=str)
+        asyncio.run_coroutine_threadsafe(self._broadcast_raw(payload), loop)
+
+    async def _broadcast_raw(self, payload: str) -> None:
+        dead: List[WebSocket] = []
+        for ws in list(self._ws_clients):
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._ws_clients.discard(ws)
+
+    def _on_voice_command(self, text: str, source: str) -> None:
+        """Called by wake listener thread when a Hinglish/English voice command arrives."""
+        def _worker() -> None:
+            result = self.agent.process_message(text, source=source, speak_reply=True)
+            if result.get("exit"):
+                self.request_shutdown()
+
+        threading.Thread(target=_worker, daemon=True, name="NOVA_VoiceTurn").start()
+
+    def handle_chat_async(self, text: str, speak: bool = True) -> Dict[str, Any]:
+        """Handles a chat message from REST/WS; runs synchronously in worker thread."""
+        result = self.agent.process_message(text, source="chat", speak_reply=speak)
+        if result.get("exit"):
+            threading.Thread(target=self.request_shutdown, daemon=True).start()
+        return result
+
+    def build_status_snapshot(self) -> Dict[str, Any]:
+        now = time.time()
+        if now - self._last_weather_fetch > 600:
+            self._last_weather_fetch = now
+            threading.Thread(target=self._refresh_weather, daemon=True).start()
+
+        stats = pc_controller.get_system_stats()
+        alerts_text = reminder_engine.list_active()
+        active_alerts_count = 0 if "no active" in alerts_text.lower() else len(alerts_text.split(","))
+        return {
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "state": event_bus.state,
+            "state_detail": event_bus.state_detail,
+            "wake_enabled": self.wake.wake_enabled,
+            "mic_index": self.audio.selected_mic_index,
+            "tts_voice": self.audio.voice,
+            "weather": self._cached_weather,
+            "smart_home_summary": smart_home_controller.get_summary(),
+            "alerts_summary": alerts_text,
+            "alerts_count": active_alerts_count,
+            "schedule_count": len(load_schedule().get("events", [])),
+            "spotify": media_controller.get_spotify_status(),
+            "brain": self.agent.get_status(),
+            "system": stats,
+        }
+
+    def _refresh_weather(self) -> None:
+        try:
+            self._cached_weather = get_live_weather("auto")
+        except Exception as exc:
+            event_bus.log("WARNING", "nova_server", "Weather refresh failed", exc)
+            self._cached_weather = "Weather offline"
+
+    def _telemetry_loop(self) -> None:
+        # Initial weather fetch
+        self._refresh_weather()
+        while not self._telemetry_stop.is_set():
+            try:
+                event_bus.emit("telemetry", {"status": self.build_status_snapshot()})
+            except Exception as exc:
+                event_bus.log("WARNING", "nova_server", "Telemetry push error", exc)
+            self._telemetry_stop.wait(timeout=4.0)
+
+    def execute_confirmation(self, confirm_id: str, approved: bool) -> Dict[str, Any]:
+        item = event_bus.pop_confirmation(confirm_id)
+        if not item:
+            return {"ok": False, "error": "Confirmation token expired or not found."}
+        if not approved:
+            event_bus.log("INFO", "nova_server", f"User cancelled action: {item['description']}")
+            return {"ok": True, "cancelled": True, "message": "Action cancelled, Boss."}
+
+        action = item.get("action")
+        payload = item.get("payload") or {}
+        if action == "pc_power":
+            res = pc_controller.request_power_action(payload.get("power_action", ""), confirmed=True)
+            event_bus.log("INFO", "pc_controller", res.get("message") or res.get("error", ""))
+            return res
+        if action == "recycle_file":
+            res = pc_controller.recycle_file_with_confirm(Path(payload.get("path", "")), confirmed=True)
+            return res
+        return {"ok": False, "error": f"Unknown confirmation action: {action}"}
+
+    def shutdown(self) -> None:
+        """Idempotent graceful teardown of all threads, audio handles, and server."""
+        if self._shutdown_once.is_set():
+            return
+        self._shutdown_once.set()
+
+        event_bus.log("INFO", "nova_server", "Initiating graceful N.O.V.A. shutdown...")
+        self._telemetry_stop.set()
+
+        try:
+            self.wake.stop()
+        except Exception as exc:
+            print(f"[SHUTDOWN] wake stop error: {exc}")
+
+        try:
+            reminder_engine.stop()
+        except Exception as exc:
+            print(f"[SHUTDOWN] reminder stop error: {exc}")
+
+        try:
+            self.audio.shutdown()
+        except Exception as exc:
+            print(f"[SHUTDOWN] audio shutdown error: {exc}")
+
+        event_bus.emit("shutdown", {"message": "N.O.V.A. offline. Goodbye, Boss."})
+
+        if self._uvicorn_server is not None:
+            self._uvicorn_server.should_exit = True
+
+    def request_shutdown(self) -> None:
+        """Triggers farewell speech briefly, then cleanly tears down window + server."""
+        def _teardown() -> None:
+            try:
+                if not self._shutdown_once.is_set():
+                    self.audio.speak("Shutting down cleanly. Goodbye, Boss.", save=False, block=True, interrupt=True)
+            except Exception:
+                pass
+            self.shutdown()
+            win = self._webview_window
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_teardown, daemon=True, name="NOVA_Shutdown").start()
+
+
+runtime: Optional[NovaRuntime] = None
+
+
+def get_runtime() -> NovaRuntime:
+    global runtime
+    if runtime is None:
+        runtime = NovaRuntime()
+    return runtime
+
+
+# ------------------------------------------------------------------
+# FastAPI App
+# ------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    rt = get_runtime()
+    rt.set_event_loop(asyncio.get_running_loop())
+    rt.start_background(enable_wake=False)
+    yield
+    rt.shutdown()
+
+
+app = FastAPI(title="N.O.V.A. Local HUD Backend", version="2.0.0", lifespan=lifespan)
+
+if UI_DIR.exists():
+    app.mount("/ui", StaticFiles(directory=str(UI_DIR)), name="ui")
+
+
+@app.get("/")
+async def index():
+    index_file = UI_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="ui/index.html missing")
+    return FileResponse(str(index_file))
+
+
+@app.get("/api/status")
+async def api_status():
+    return get_runtime().build_status_snapshot()
+
+
+@app.get("/api/snapshot")
+async def api_snapshot():
+    rt = get_runtime()
+    snap = event_bus.get_snapshot()
+    snap["status"] = rt.build_status_snapshot()
+    snap["microphones"] = rt.audio.list_microphones()
+    return snap
+
+
+@app.post("/api/chat")
+async def api_chat(req: ChatRequest):
+    rt = get_runtime()
+    result = await asyncio.to_thread(rt.handle_chat_async, req.text, req.speak)
+    return JSONResponse(result)
+
+
+@app.post("/api/talk")
+async def api_talk():
+    get_runtime().wake.trigger_push_to_talk()
+    return {"ok": True, "message": "Push-to-talk triggered."}
+
+
+@app.post("/api/stop-speaking")
+async def api_stop_speaking():
+    get_runtime().audio.stop_speaking()
+    return {"ok": True, "message": "Speech stopped."}
+
+
+@app.post("/api/wake-mode")
+async def api_wake_mode(req: WakeModeRequest):
+    enabled = get_runtime().wake.set_wake_enabled(req.enabled)
+    return {"ok": True, "wake_enabled": enabled}
+
+
+@app.get("/api/mics")
+async def api_mics():
+    rt = get_runtime()
+    return {"ok": True, "selected": rt.audio.selected_mic_index, "microphones": rt.audio.list_microphones()}
+
+
+@app.post("/api/mics/select")
+async def api_mics_select(req: MicSelectRequest):
+    return get_runtime().audio.set_microphone(req.device_index)
+
+
+@app.get("/api/briefing")
+async def api_briefing():
+    rt = get_runtime()
+    res = await asyncio.to_thread(
+        rt.handle_chat_async,
+        "Give me my tactical flash briefing.",
+        True,
+    )
+    return res
+
+
+@app.get("/api/smart-home")
+async def api_smart_home_get():
+    return {"ok": True, "summary": smart_home_controller.get_summary(), "devices": smart_home_controller.devices}
+
+
+@app.post("/api/smart-home")
+async def api_smart_home_cmd(req: SmartHomeRequest):
+    handled, resp = smart_home_controller.handle_command(req.command)
+    return {"ok": handled, "message": resp, "devices": smart_home_controller.devices}
+
+
+@app.get("/api/alerts")
+async def api_alerts():
+    return {"ok": True, "summary": reminder_engine.list_active()}
+
+
+@app.get("/api/memories")
+async def api_memories(q: str = "", limit: int = 15):
+    return {"ok": True, "memories": search_memories_db(q, limit=limit)}
+
+
+@app.post("/api/code/save")
+async def api_code_save(req: SaveCodeRequest):
+    res = save_code_to_workspace(req.path, req.content)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@app.post("/api/confirm")
+async def api_confirm(req: ConfirmRequest):
+    res = get_runtime().execute_confirmation(req.confirm_id, req.approved)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+@app.post("/api/shutdown")
+async def api_shutdown():
+    get_runtime().request_shutdown()
+    return {"ok": True, "message": "Graceful shutdown initiated."}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    rt = get_runtime()
+    rt._ws_clients.add(ws)
+    try:
+        # Send immediate hydration snapshot
+        snap = event_bus.get_snapshot()
+        snap["type"] = "snapshot"
+        snap["status"] = rt.build_status_snapshot()
+        snap["microphones"] = rt.audio.list_microphones()
+        await ws.send_text(json.dumps(snap, default=str))
+
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                await ws.send_text(json.dumps({"type": "log", "level": "ERROR", "source": "ws", "message": "Invalid JSON"}))
+                continue
+
+            mtype = msg.get("type")
+            if mtype == "chat":
+                text = str(msg.get("text", "")).strip()
+                speak = bool(msg.get("speak", True))
+                if text:
+                    threading.Thread(
+                        target=rt.handle_chat_async,
+                        args=(text, speak),
+                        daemon=True,
+                        name="NOVA_ChatTurn",
+                    ).start()
+            elif mtype == "talk":
+                rt.wake.trigger_push_to_talk()
+            elif mtype == "stop_speaking":
+                rt.audio.stop_speaking()
+            elif mtype == "wake_mode":
+                rt.wake.set_wake_enabled(bool(msg.get("enabled", False)))
+            elif mtype == "ping":
+                await ws.send_text(json.dumps({"type": "pong"}))
+            elif mtype == "shutdown":
+                rt.request_shutdown()
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        event_bus.log("WARNING", "ws", "WebSocket error", exc)
+    finally:
+        rt._ws_clients.discard(ws)
+
+
+# ------------------------------------------------------------------
+# Port selection & Desktop Launcher
+# ------------------------------------------------------------------
+def _find_free_port(preferred: int = 8765) -> int:
+    for port in (preferred, *range(8766, 8790)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_for_server(host: str, port: int, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex((host, port)) == 0:
+                return True
+        time.sleep(0.1)
+    return False
+
+
+def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = False, enable_wake: bool = False) -> None:
+    chosen_port = port or _find_free_port(8765)
+    url = f"http://{host}:{chosen_port}"
+
+    rt = get_runtime()
+    if enable_wake:
+        rt.wake.set_wake_enabled(True)
+
+    config = uvicorn.Config(app, host=host, port=chosen_port, log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    rt._uvicorn_server = server
+
+    server_thread = threading.Thread(target=server.run, daemon=True, name="NOVA_FastAPI")
+    server_thread.start()
+
+    if not _wait_for_server(host, chosen_port, timeout=12.0):
+        print(f"[ERROR] Server failed to start at {url}")
+        rt.shutdown()
+        sys.exit(1)
+
+    print(f"\n[*] N.O.V.A. HUD Backend online at {url}")
+    print("[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.\n")
+
+    use_browser = browser_only
+    if not use_browser:
+        try:
+            import webview  # type: ignore
+
+            window = webview.create_window(
+                title="N.O.V.A. — Tactical Desktop AI",
+                url=url,
+                width=1280,
+                height=820,
+                min_size=(940, 620),
+                background_color="#070b12",
+            )
+            rt._webview_window = window
+
+            def _on_closed() -> None:
+                rt.shutdown()
+
+            window.events.closed += _on_closed
+            webview.start(debug=False)
+            rt.shutdown()
+            server_thread.join(timeout=3.0)
+            return
+        except Exception as exc:
+            event_bus.log("WARNING", "nova_server", "pywebview unavailable; opening default browser instead", exc)
+            use_browser = True
+
+    if use_browser:
+        webbrowser.open(url)
+        try:
+            while server_thread.is_alive() and not rt._shutdown_once.is_set():
+                time.sleep(0.4)
+        except KeyboardInterrupt:
+            print("\n[*] KeyboardInterrupt received. Shutting down...")
+        finally:
+            rt.shutdown()
+            server_thread.join(timeout=3.0)
+
+
+# ------------------------------------------------------------------
+# CLI Smoke Tests
+# ------------------------------------------------------------------
+def run_smoke_tests(test_tts: bool, test_mic: bool, test_brain: bool) -> int:
+    failed = False
+    audio = AudioEngine()
+    try:
+        if test_tts:
+            print("\n=== TTS Smoke Test ===")
+            res = audio.test_tts()
+            print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                failed = True
+
+        if test_mic:
+            print("\n=== Microphone Smoke Test ===")
+            mics = audio.list_microphones()
+            print(f"Detected {len(mics)} non-loopback input device(s):")
+            for m in mics:
+                mark = " (DEFAULT)" if m["is_default"] else ""
+                print(f"  [{m['index']}] {m['name']} — {m['channels']}ch @ {m['sample_rate']}Hz{mark}")
+            if not mics:
+                print("[ERROR] No valid microphones found!")
+                failed = True
+            else:
+                print("\nListening for up to 5 seconds (speak Hinglish or English, or stay silent to test timeout)...")
+                res = audio.listen_once(timeout=5.0, phrase_time_limit=6.0, ambient_duration=0.3, emit_state=False)
+                print(json.dumps(res, indent=2))
+                if not res.get("ok") and res.get("error") not in ("timeout", "no_speech"):
+                    failed = True
+
+        if test_brain:
+            print("\n=== Gemini Brain & Tool-Calling Smoke Test ===")
+            agent = AgentRouter(speak_fn=None)
+            res = agent.smoke_test()
+            print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                failed = True
+    finally:
+        audio.shutdown()
+
+    return 1 if failed else 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="N.O.V.A. v2 Desktop HUD & Backend")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0, help="Port to bind (0 = auto free port starting 8765)")
+    parser.add_argument("--browser", action="store_true", help="Open HUD in default browser instead of pywebview")
+    parser.add_argument("--wake", action="store_true", help="Start with continuous wake-word mode enabled")
+    parser.add_argument("--test-tts", action="store_true", help="Run TTS synthesis/playback/cleanup smoke test")
+    parser.add_argument("--test-mic", action="store_true", help="Run microphone enumeration & STT smoke test")
+    parser.add_argument("--test-brain", action="store_true", help="Run Gemini tool-calling brain smoke test")
+    args = parser.parse_args()
+
+    if args.test_tts or args.test_mic or args.test_brain:
+        code = run_smoke_tests(args.test_tts, args.test_mic, args.test_brain)
+        sys.exit(code)
+
+    launch_hud(host=args.host, port=args.port, browser_only=args.browser, enable_wake=args.wake)
+
+
+if __name__ == "__main__":
+    main()

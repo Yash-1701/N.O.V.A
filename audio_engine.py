@@ -1,0 +1,594 @@
+"""Isolated, crash-proof Hinglish voice engine (edge-tts + pygame-ce + PyAudioWPatch + SpeechRecognition)."""
+from __future__ import annotations
+
+import asyncio
+import os
+import queue
+import re
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import speech_recognition as sr
+
+from nova_events import event_bus
+
+# Ensure SpeechRecognition always binds PyAudioWPatch when available
+try:
+    import pyaudiowpatch  # type: ignore
+
+    sys.modules["pyaudio"] = pyaudiowpatch
+except Exception as _pa_exc:
+    pyaudiowpatch = None  # type: ignore
+    event_bus.log("WARNING", "audio_engine", "PyAudioWPatch import failed; falling back to default pyaudio", _pa_exc)
+
+try:
+    import edge_tts  # type: ignore
+except Exception as _edge_exc:
+    edge_tts = None  # type: ignore
+    event_bus.log("WARNING", "audio_engine", "edge-tts unavailable; offline pyttsx3 fallback only", _edge_exc)
+
+try:
+    import pygame  # type: ignore
+except Exception as _pg_exc:
+    pygame = None  # type: ignore
+    event_bus.log("WARNING", "audio_engine", "pygame-ce unavailable; offline pyttsx3 fallback only", _pg_exc)
+
+try:
+    import pyttsx3  # type: ignore
+except Exception:
+    pyttsx3 = None  # type: ignore
+
+DEFAULT_TTS_VOICE = os.getenv("NOVA_TTS_VOICE", "en-IN-NeerjaNeural")
+AUDIO_TEMP_DIR = Path(tempfile.gettempdir()) / "nova_audio"
+
+
+def _clean_text_for_speech(text: str) -> str:
+    """Strips markdown syntax and code noise so TTS speaks cleanly."""
+    if not text:
+        return ""
+    # Replace fenced code blocks with a spoken placeholder
+    cleaned = re.sub(r"```[\s\S]*?```", " Code block sent to the code drawer. ", text)
+    # Strip inline markdown links [label](url) -> label
+    cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", cleaned)
+    # Strip bare URLs
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    # Strip markdown symbols
+    cleaned = cleaned.replace("`", "").replace("**", "").replace("*", "").replace("#", "")
+    # Collapse pipe-delimited table borders
+    cleaned = re.sub(r"\|[-:\s]+\|", " ", cleaned)
+    cleaned = cleaned.replace("|", ", ")
+    # Collapse whitespace
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+class AudioEngine:
+    """Dedicated-thread TTS playback and lock-safe Hinglish STT engine."""
+
+    def __init__(self, voice: str = DEFAULT_TTS_VOICE) -> None:
+        self.voice = voice
+        self.temp_dir = AUDIO_TEMP_DIR
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self._sweep_stale_temp_files()
+
+        # Shared locks to guarantee zero race between TTS, mixer, and mic
+        self._mixer_lock = threading.Lock()
+        self.mic_lock = threading.Lock()
+
+        # Speech queue + cancel control (per-utterance generation prevents races)
+        self._tts_queue: "queue.Queue[Optional[Tuple[int, str, bool, Optional[Callable[[], None]]]]]" = queue.Queue()
+        self._gen_lock = threading.Lock()
+        self._generation: int = 0
+        self._speaking_event = threading.Event()
+        self._shutdown_event = threading.Event()
+        self._tts_thread: Optional[threading.Thread] = None
+        self._offline_engine: Any = None
+        self._current_file: Optional[Path] = None
+
+        # Microphone configuration
+        env_mic = os.getenv("NOVA_MIC_INDEX", "").strip()
+        self.selected_mic_index: Optional[int] = int(env_mic) if env_mic.isdigit() else None
+        self.last_spoken_text: str = ""
+        self.last_error: Optional[str] = None
+
+        self._init_mixer()
+        self._start_tts_worker()
+
+    # ------------------------------------------------------------------
+    # Temp directory & pygame-ce safety helpers
+    # ------------------------------------------------------------------
+    def _sweep_stale_temp_files(self) -> None:
+        """Removes leftover MP3 files from previous crashed sessions."""
+        try:
+            for item in self.temp_dir.glob("nova_tts_*.mp3"):
+                try:
+                    item.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except Exception as exc:
+            event_bus.log("WARNING", "audio_engine", "Failed sweeping stale temp audio", exc)
+
+    def _init_mixer(self) -> bool:
+        if pygame is None:
+            return False
+        with self._mixer_lock:
+            try:
+                if not pygame.mixer.get_init():
+                    pygame.mixer.init()
+                return True
+            except Exception as exc:
+                self.last_error = f"pygame mixer init failed: {exc}"
+                event_bus.log("ERROR", "audio_engine", "pygame mixer init failed", exc)
+                return False
+
+    def _safe_mixer_unload(self) -> None:
+        if pygame is None:
+            return
+        with self._mixer_lock:
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+            except Exception as exc:
+                event_bus.log("WARNING", "audio_engine", "mixer stop error", exc)
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.unload()
+            except Exception as exc:
+                event_bus.log("WARNING", "audio_engine", "mixer unload error", exc)
+        # Allow Windows kernel to release the MP3 file handle
+        time.sleep(0.08)
+
+    def _is_cancelled(self, gen: int) -> bool:
+        with self._gen_lock:
+            return self._shutdown_event.is_set() or gen != self._generation
+
+    def _safe_mixer_load(self, path: Path, gen: int, retries: int = 10, delay: float = 0.08) -> bool:
+        if pygame is None:
+            return False
+        self._safe_mixer_unload()
+        for attempt in range(retries):
+            if self._is_cancelled(gen):
+                return False
+            try:
+                with self._mixer_lock:
+                    if not pygame.mixer.get_init():
+                        pygame.mixer.init()
+                    pygame.mixer.music.load(str(path))
+                return True
+            except Exception as exc:
+                if attempt == retries - 1:
+                    event_bus.log("ERROR", "audio_engine", f"Failed loading TTS file {path.name}", exc)
+                time.sleep(delay)
+        return False
+
+    def _safe_remove(self, path: Optional[Path], retries: int = 10, delay: float = 0.08) -> None:
+        if path is None:
+            return
+        for _ in range(retries):
+            try:
+                if path.exists():
+                    path.unlink()
+                return
+            except OSError:
+                time.sleep(delay)
+        event_bus.log("WARNING", "audio_engine", f"Temp audio file still locked after retries: {path.name}")
+
+    # ------------------------------------------------------------------
+    # Dedicated TTS worker thread
+    # ------------------------------------------------------------------
+    def _start_tts_worker(self) -> None:
+        if self._tts_thread and self._tts_thread.is_alive():
+            return
+        self._tts_thread = threading.Thread(
+            target=self._tts_worker_loop,
+            daemon=True,
+            name="NOVA_TTS_Worker",
+        )
+        self._tts_thread.start()
+
+    def _get_offline_engine(self) -> Any:
+        if pyttsx3 is None:
+            return None
+        if self._offline_engine is None:
+            try:
+                engine = pyttsx3.init()
+                voices = engine.getProperty("voices") or []
+                for v in voices:
+                    vname = (getattr(v, "name", "") or "").lower()
+                    if "india" in vname or "heera" in vname or "neerja" in vname or "zira" in vname:
+                        engine.setProperty("voice", v.id)
+                        break
+                engine.setProperty("rate", 185)
+                self._offline_engine = engine
+            except Exception as exc:
+                event_bus.log("ERROR", "audio_engine", "Offline pyttsx3 init failed", exc)
+                self._offline_engine = False
+        return self._offline_engine if self._offline_engine is not False else None
+
+    async def _synthesize_edge_tts(self, text: str, output_path: Path) -> None:
+        if edge_tts is None:
+            raise RuntimeError("edge-tts package is not installed")
+        communicate = edge_tts.Communicate(text, self.voice)
+        await communicate.save(str(output_path))
+
+    def _play_offline_fallback(self, text: str) -> None:
+        engine = self._get_offline_engine()
+        if not engine:
+            event_bus.log("ERROR", "audio_engine", "Both edge-tts and offline pyttsx3 failed; speech skipped.")
+            return
+        try:
+            event_bus.log("WARNING", "audio_engine", "Using offline pyttsx3 fallback voice.")
+            engine.say(text)
+            engine.runAndWait()
+        except Exception as exc:
+            event_bus.log("ERROR", "audio_engine", "Offline pyttsx3 playback failed", exc)
+
+    def _speak_once(self, gen: int, text: str, save: bool = True) -> None:
+        spoken = _clean_text_for_speech(text)
+        if not spoken or self._is_cancelled(gen):
+            return
+        if save:
+            self.last_spoken_text = spoken
+
+        self._speaking_event.set()
+        event_bus.set_state("speaking", "Speaking response...")
+
+        tmp_path = self.temp_dir / f"nova_tts_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.mp3"
+        self._current_file = tmp_path
+
+        try:
+            if edge_tts is not None and pygame is not None:
+                # Synthesize cleanly on an isolated event loop inside this worker thread
+                asyncio.run(self._synthesize_edge_tts(spoken, tmp_path))
+
+                if self._is_cancelled(gen):
+                    return
+
+                if not tmp_path.exists() or tmp_path.stat().st_size == 0:
+                    raise RuntimeError("edge-tts produced an empty audio file")
+
+                if not self._safe_mixer_load(tmp_path, gen):
+                    if self._is_cancelled(gen):
+                        return
+                    raise RuntimeError(f"pygame-ce could not load {tmp_path.name}")
+
+                if self._is_cancelled(gen):
+                    return
+
+                with self._mixer_lock:
+                    pygame.mixer.music.play()
+
+                clock = pygame.time.Clock()
+                while not self._is_cancelled(gen):
+                    with self._mixer_lock:
+                        busy = pygame.mixer.get_init() and pygame.mixer.music.get_busy()
+                    if not busy:
+                        break
+                    # Check Escape key on Windows for hardware barge-in
+                    if sys.platform == "win32":
+                        try:
+                            import ctypes
+
+                            if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                                self.stop_speaking(silent=True)
+                                break
+                        except Exception:
+                            pass
+                    clock.tick(25)
+            else:
+                self._play_offline_fallback(spoken)
+        except Exception as exc:
+            self.last_error = f"TTS error: {exc}"
+            event_bus.log("ERROR", "audio_engine", f"edge-tts/pygame playback failed ({self.voice})", exc)
+            if not self._is_cancelled(gen):
+                self._play_offline_fallback(spoken)
+        finally:
+            self._safe_mixer_unload()
+            self._safe_remove(tmp_path)
+            self._current_file = None
+            self._speaking_event.clear()
+            if not self._shutdown_event.is_set():
+                if event_bus.state == "speaking":
+                    event_bus.set_state("idle", "Standing by")
+
+    def _tts_worker_loop(self) -> None:
+        while not self._shutdown_event.is_set():
+            try:
+                item = self._tts_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None:
+                self._tts_queue.task_done()
+                break
+            gen, text, save, on_done = item
+            try:
+                if not self._is_cancelled(gen):
+                    self._speak_once(gen, text, save=save)
+            except Exception as exc:
+                event_bus.log("ERROR", "audio_engine", "Unexpected TTS worker failure", exc)
+            finally:
+                if on_done is not None:
+                    try:
+                        on_done()
+                    except Exception as cb_exc:
+                        event_bus.log("WARNING", "audio_engine", "TTS on_done callback failed", cb_exc)
+                self._tts_queue.task_done()
+
+    # ------------------------------------------------------------------
+    # Public TTS API
+    # ------------------------------------------------------------------
+    def is_speaking(self) -> bool:
+        return self._speaking_event.is_set()
+
+    def speak(
+        self,
+        text: str,
+        *,
+        save: bool = True,
+        block: bool = False,
+        interrupt: bool = False,
+        on_done: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Queues text for TTS playback without blocking the UI or asyncio loop."""
+        if self._shutdown_event.is_set() or not text or not text.strip():
+            return
+        if interrupt:
+            self.stop_speaking(silent=True)
+
+        with self._gen_lock:
+            gen = self._generation
+
+        if block:
+            done_evt = threading.Event()
+
+            def _finish() -> None:
+                if on_done:
+                    on_done()
+                done_evt.set()
+
+            self._tts_queue.put((gen, text, save, _finish))
+            done_evt.wait(timeout=120)
+        else:
+            self._tts_queue.put((gen, text, save, on_done))
+
+    def stop_speaking(self, silent: bool = False) -> None:
+        """Instant barge-in: halts active playback and drains any queued utterances."""
+        with self._gen_lock:
+            self._generation += 1
+        # Drain queue
+        while True:
+            try:
+                item = self._tts_queue.get_nowait()
+                self._tts_queue.task_done()
+                if item is None:
+                    break
+            except queue.Empty:
+                break
+
+        self._safe_mixer_unload()
+        if self._offline_engine and self._offline_engine is not False:
+            try:
+                self._offline_engine.stop()
+            except Exception:
+                pass
+        self._speaking_event.clear()
+        if not silent:
+            event_bus.log("INFO", "audio_engine", "Speech interrupted by user.")
+            if event_bus.state == "speaking":
+                event_bus.set_state("idle", "Speech stopped")
+
+    # ------------------------------------------------------------------
+    # Microphone enumeration & Hinglish STT API
+    # ------------------------------------------------------------------
+    def list_microphones(self) -> List[Dict[str, Any]]:
+        """Lists valid input microphones, excluding WASAPI [Loopback] output mirrors."""
+        devices: List[Dict[str, Any]] = []
+        pa_mod = pyaudiowpatch
+        if pa_mod is None:
+            try:
+                import pyaudio  # type: ignore
+
+                pa_mod = pyaudio
+            except Exception as exc:
+                event_bus.log("ERROR", "audio_engine", "No PyAudio backend available to list mics", exc)
+                return devices
+
+        pa = None
+        try:
+            pa = pa_mod.PyAudio()
+            default_idx: Optional[int] = None
+            try:
+                default_info = pa.get_default_input_device_info()
+                default_idx = int(default_info.get("index"))
+            except Exception:
+                default_idx = None
+
+            count = pa.get_device_count()
+            for idx in range(count):
+                try:
+                    info = pa.get_device_info_by_index(idx)
+                except Exception:
+                    continue
+                if info.get("maxInputChannels", 0) <= 0:
+                    continue
+                name = str(info.get("name", f"Device {idx}"))
+                if "[loopback]" in name.lower():
+                    continue
+                devices.append(
+                    {
+                        "index": idx,
+                        "name": name,
+                        "channels": int(info.get("maxInputChannels", 0)),
+                        "sample_rate": int(info.get("defaultSampleRate", 44100)),
+                        "is_default": (idx == default_idx),
+                    }
+                )
+        except Exception as exc:
+            self.last_error = f"Mic enumeration failed: {exc}"
+            event_bus.log("ERROR", "audio_engine", "Failed enumerating microphones", exc)
+        finally:
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
+        return devices
+
+    def set_microphone(self, device_index: Optional[int]) -> Dict[str, Any]:
+        """Selects preferred microphone device index (None = auto/default)."""
+        if device_index is not None:
+            valid = {d["index"] for d in self.list_microphones()}
+            if device_index not in valid:
+                msg = f"Microphone index {device_index} not found or is a loopback device."
+                event_bus.log("WARNING", "audio_engine", msg)
+                return {"ok": False, "error": msg, "selected": self.selected_mic_index}
+        self.selected_mic_index = device_index
+        label = "auto-default" if device_index is None else f"index {device_index}"
+        event_bus.log("INFO", "audio_engine", f"Microphone set to {label}.")
+        return {"ok": True, "selected": self.selected_mic_index}
+
+    def _candidate_mic_indices(self) -> List[Optional[int]]:
+        """Builds an ordered fallback list of valid non-loopback mic indices."""
+        candidates: List[Optional[int]] = []
+        if self.selected_mic_index is not None:
+            candidates.append(self.selected_mic_index)
+        candidates.append(None)  # System default
+        mics = self.list_microphones()
+        # Prefer default or real hardware mics over virtual mappers
+        for mic in sorted(mics, key=lambda d: (not d["is_default"], "mapper" in d["name"].lower())):
+            idx = mic["index"]
+            if idx not in candidates:
+                candidates.append(idx)
+        return candidates
+
+    def listen_once(
+        self,
+        *,
+        timeout: float = 6.0,
+        phrase_time_limit: float = 14.0,
+        ambient_duration: float = 0.3,
+        emit_state: bool = True,
+        emit_transcript_events: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        """Captures one utterance with PyAudioWPatch + SpeechRecognition (hi-IN -> en-IN)."""
+        if self._shutdown_event.is_set() or (cancel_event and cancel_event.is_set()):
+            return {"ok": False, "text": "", "language": "", "error": "cancelled"}
+
+        if not self.mic_lock.acquire(timeout=1.5):
+            return {"ok": False, "text": "", "language": "", "error": "Microphone busy"}
+
+        recognizer = sr.Recognizer()
+        recognizer.dynamic_energy_threshold = True
+        recognizer.pause_threshold = 0.65
+        recognizer.non_speaking_duration = 0.35
+
+        audio = None
+        last_err: Optional[str] = None
+        used_mic: Optional[int] = None
+
+        try:
+            if emit_state:
+                event_bus.set_state("listening", "Listening (Hinglish hi-IN / en-IN)...")
+
+            for mic_idx in self._candidate_mic_indices():
+                if self._shutdown_event.is_set() or (cancel_event and cancel_event.is_set()):
+                    return {"ok": False, "text": "", "language": "", "error": "cancelled"}
+                try:
+                    mic = sr.Microphone(device_index=mic_idx) if mic_idx is not None else sr.Microphone()
+                    with mic as source:
+                        if ambient_duration > 0:
+                            recognizer.adjust_for_ambient_noise(source, duration=ambient_duration)
+                        audio = recognizer.listen(
+                            source,
+                            timeout=timeout,
+                            phrase_time_limit=phrase_time_limit,
+                        )
+                    used_mic = mic_idx
+                    last_err = None
+                    break
+                except sr.WaitTimeoutError:
+                    return {"ok": False, "text": "", "language": "", "error": "timeout"}
+                except Exception as exc:
+                    last_err = f"mic({mic_idx}): {exc}"
+                    event_bus.log("WARNING", "audio_engine", f"Mic attempt {mic_idx} failed, trying fallback", exc)
+                    continue
+
+            if audio is None:
+                self.last_error = last_err or "No working microphone found"
+                event_bus.log("ERROR", "audio_engine", f"Speech capture failed: {self.last_error}")
+                return {"ok": False, "text": "", "language": "", "error": self.last_error}
+
+            # Dual-language Hinglish recognition: hi-IN first, then en-IN fallback
+            transcript = ""
+            detected_lang = ""
+            for lang in ("hi-IN", "en-IN"):
+                try:
+                    res = recognizer.recognize_google(audio, language=lang)
+                    if res and res.strip():
+                        transcript = res.strip()
+                        detected_lang = lang
+                        break
+                except sr.UnknownValueError:
+                    continue
+                except sr.RequestError as req_exc:
+                    last_err = f"Speech recognition API error ({lang}): {req_exc}"
+                    event_bus.log("ERROR", "audio_engine", last_err)
+                except Exception as rec_exc:
+                    last_err = f"Recognition error ({lang}): {rec_exc}"
+                    event_bus.log("WARNING", "audio_engine", last_err)
+
+            if not transcript:
+                return {"ok": False, "text": "", "language": "", "error": last_err or "no_speech"}
+
+            if emit_transcript_events:
+                event_bus.emit_transcript(transcript, language=detected_lang, final=True)
+            return {
+                "ok": True,
+                "text": transcript,
+                "language": detected_lang,
+                "mic_index": used_mic,
+                "error": None,
+            }
+        finally:
+            self.mic_lock.release()
+            if emit_state and event_bus.state == "listening" and not self._shutdown_event.is_set():
+                event_bus.set_state("idle", "Standing by")
+
+    def test_tts(self, text: str = "Systems check complete. N.O.V.A. voice engine online, Boss.") -> Dict[str, Any]:
+        """Runs a synchronous TTS smoke test (synth + load + play + cleanup)."""
+        t0 = time.time()
+        try:
+            self.speak(text, save=False, block=True, interrupt=True)
+            elapsed = round(time.time() - t0, 2)
+            return {"ok": True, "voice": self.voice, "elapsed_s": elapsed, "temp_dir": str(self.temp_dir)}
+        except Exception as exc:
+            event_bus.log("ERROR", "audio_engine", "TTS smoke test failed", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def shutdown(self) -> None:
+        """Gracefully stops TTS worker, unloads mixer, and sweeps temp files."""
+        self._shutdown_event.set()
+        self.stop_speaking(silent=True)
+        try:
+            self._tts_queue.put_nowait(None)
+        except Exception:
+            pass
+        if self._tts_thread and self._tts_thread.is_alive():
+            self._tts_thread.join(timeout=2.5)
+        self._safe_mixer_unload()
+        if pygame is not None:
+            with self._mixer_lock:
+                try:
+                    if pygame.mixer.get_init():
+                        pygame.mixer.quit()
+                except Exception:
+                    pass
+        self._safe_remove(self._current_file)
+        self._sweep_stale_temp_files()
+        event_bus.log("INFO", "audio_engine", "Audio engine shut down cleanly.")

@@ -1,0 +1,25 @@
+{
+    "events": [
+        {
+            "time": "10:30 AM",
+            "title": "Neural Core Diagnostics & Code Review",
+            "days": [
+                "all"
+            ]
+        },
+        {
+            "time": "02:00 PM",
+            "title": "Project Operations Sync",
+            "days": [
+                "weekdays"
+            ]
+        },
+        {
+            "time": "05:00 PM",
+            "title": "Hardware Integrity Check",
+            "days": [
+                "all"
+            ]
+        }
+    ]
+}

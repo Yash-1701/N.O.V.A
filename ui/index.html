@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>N.O.V.A. — ARKA Tactical HUD</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body data-state="idle">
+  <div class="hud-bg" aria-hidden="true"></div>
+
+  <div class="hud-shell">
+    <!-- Top Briefing & Status Strip -->
+    <header class="status-strip" role="banner">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-title">N.O.V.A.</span>
+        <span class="brand-sub">ARKA CORE v2</span>
+      </div>
+
+      <div class="telemetry-row" aria-label="System telemetry">
+        <span class="pill" id="pill-clock">--:--:--</span>
+        <span class="pill" id="pill-cpu">CPU --%</span>
+        <span class="pill" id="pill-ram">RAM --%</span>
+        <span class="pill" id="pill-batt" hidden>BAT --%</span>
+        <span class="pill pill-accent" id="pill-alerts">Alerts: 0</span>
+        <span class="pill" id="pill-spotify">Spotify: fallback</span>
+        <span class="pill" id="pill-model">Brain: --</span>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-briefing" title="Run flash briefing">Briefing</button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          id="btn-drawer-open"
+          aria-expanded="false"
+          aria-controls="code-drawer"
+        >Code Drawer <span class="badge" id="code-count">0</span></button>
+        <button type="button" class="btn btn-danger btn-sm" id="btn-shutdown">Shutdown</button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Tactical Grid -->
+    <main class="hud-main">
+      <!-- Left Column: Animated Arc Orb + Controls + Live Transcript + Sensors -->
+      <section class="orb-panel" aria-label="Voice Core">
+        <div class="orb-stage">
+          <div class="orb" id="nova-orb" role="img" aria-label="NOVA status orb: idle">
+            <div class="orb-ring orb-ring-outer"></div>
+            <div class="orb-ring orb-ring-mid"></div>
+            <div class="orb-ring orb-ring-inner"></div>
+            <div class="orb-core">
+              <div class="eq-bars" aria-hidden="true">
+                <span></span><span></span><span></span><span></span><span></span>
+              </div>
+            </div>
+          </div>
+          <div class="state-readout">
+            <span class="state-label" id="state-label">IDLE</span>
+            <span class="state-detail" id="state-detail">Connecting to N.O.V.A. Core...</span>
+          </div>
+        </div>
+
+        <div class="live-transcript" aria-live="polite">
+          <div class="panel-label">LIVE TRANSCRIPT</div>
+          <p id="transcript-text" class="transcript-text">Press Talk or enable Wake Word and speak in Hinglish or English.</p>
+        </div>
+
+        <div class="voice-controls">
+          <button type="button" class="btn btn-primary btn-lg" id="btn-talk">
+            <span class="dot-live" aria-hidden="true"></span> Talk
+          </button>
+          <button type="button" class="btn btn-warn btn-lg" id="btn-stop">Stop Speaking</button>
+        </div>
+
+        <div class="mic-config">
+          <div class="field-row">
+            <label for="mic-select" class="field-label">Microphone</label>
+            <select id="mic-select" class="hud-select">
+              <option value="">Auto (Default)</option>
+            </select>
+          </div>
+          <label class="toggle-row" for="wake-toggle">
+            <input type="checkbox" id="wake-toggle">
+            <span>Wake Word ("Hey Nova")</span>
+          </label>
+          <label class="toggle-row" for="tts-toggle">
+            <input type="checkbox" id="tts-toggle" checked>
+            <span>Speak Responses (Neerja Neural)</span>
+          </label>
+        </div>
+
+        <div class="briefing-card">
+          <div class="panel-label">ENVIRONMENT &amp; HOME</div>
+          <p id="weather-text" class="brief-line">Weather: syncing...</p>
+          <p id="home-text" class="brief-line">Smart Home: syncing...</p>
+        </div>
+      </section>
+
+      <!-- Right Column: Chat Stream + Composer + Visible Error/Event Log -->
+      <section class="chat-panel" aria-label="Command Stream">
+        <div class="chat-stream" id="chat-stream" role="log" aria-live="polite" aria-relevant="additions">
+          <div class="empty-state" id="empty-state">
+            <h2>Ready for orders, Boss.</h2>
+            <p>Ask in Hinglish or English — code, comparisons, smart home, Spotify, YouTube, reminders, or PC control.</p>
+            <div class="quick-chips">
+              <button type="button" class="chip" data-prompt="Give me my flash briefing">Flash Briefing</button>
+              <button type="button" class="chip" data-prompt="Compare Python FastAPI vs Flask vs Django in a table">Compare Frameworks</button>
+              <button type="button" class="chip" data-prompt="Smart home status check karo">Smart Home Status</button>
+              <button type="button" class="chip" data-prompt="Write a Python password generator and check its syntax">Generate Python Tool</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Visible Toast Error Banner -->
+        <div class="error-banner" id="error-banner" role="alert" hidden>
+          <span id="error-banner-text"></span>
+          <button type="button" class="btn-icon" id="btn-dismiss-error" aria-label="Dismiss error">&times;</button>
+        </div>
+
+        <!-- IME-Safe Composer -->
+        <form id="chat-form" class="composer">
+          <label for="chat-input" class="visually-hidden">Command or message for N.O.V.A.</label>
+          <textarea
+            id="chat-input"
+            rows="2"
+            placeholder="Command N.O.V.A. in English or Hinglish... (Enter to send, Shift+Enter for newline)"
+          ></textarea>
+          <button type="submit" class="btn btn-primary" id="btn-send">Send</button>
+        </form>
+
+        <!-- System & Error Log Panel -->
+        <details class="log-panel" id="log-panel">
+          <summary>
+            <span>System &amp; Error Log</span>
+            <span class="log-counters">
+              <span class="badge badge-warn" id="warn-count">0 warn</span>
+              <span class="badge badge-err" id="err-count">0 err</span>
+            </span>
+          </summary>
+          <div class="log-list" id="log-list" role="log"></div>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-Over Syntax-Highlighted Code Drawer (Native Modal Dialog) -->
+  <dialog class="Drawer" id="code-drawer" aria-label="Code Drawer">
+    <div class="Drawer-scroller">
+      <section class="Drawer-sheet">
+        <header class="drawer-header">
+          <div>
+            <div class="panel-label">WORKSPACE CODE DRAWER</div>
+            <h2 id="drawer-title" class="drawer-title">No snippet loaded</h2>
+          </div>
+          <button type="button" id="drawer-close" class="btn btn-ghost btn-sm" aria-label="Close code drawer" autofocus>Close</button>
+        </header>
+
+        <div class="drawer-tabs" id="drawer-tabs" role="tablist" aria-label="Recent code snippets"></div>
+
+        <div class="drawer-toolbar">
+          <span class="pill" id="drawer-lang">text</span>
+          <span class="copy">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm copy-button"
+              id="btn-copy-code"
+              command="--copy"
+              commandfor="drawer-code"
+              aria-label="Copy code snippet"
+            >Copy</button>
+            <span class="tip" role="status"></span>
+          </span>
+          <div class="save-group">
+            <label for="save-path-input" class="visually-hidden">Save path inside NOVA or sandbox</label>
+            <input type="text" id="save-path-input" class="hud-input" placeholder="sandbox/script.py">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-save-code">Save to File</button>
+          </div>
+        </div>
+        <p id="save-feedback" class="save-feedback" role="status"></p>
+
+        <div class="code-view-wrap">
+          <pre class="code-pre" tabindex="0"><code id="drawer-code" class="code-block"></code></pre>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Confirmation Modal for Destructive PC Actions -->
+  <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">Confirm Tactical Action</h2>
+    <p id="confirm-desc">Are you sure?</p>
+    <div class="confirm-actions">
+      <button type="button" class="btn btn-ghost" id="btn-confirm-cancel">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-confirm-ok">Confirm</button>
+    </div>
+  </dialog>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>
