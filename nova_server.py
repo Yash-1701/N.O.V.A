@@ -610,7 +610,14 @@ def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = Fals
     rt = get_runtime()
     rt._default_wake = enable_wake
 
-    config = uvicorn.Config(app, host=host, port=chosen_port, log_level="warning", access_log=False)
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=chosen_port,
+        log_level="warning",
+        access_log=False,
+        log_config=None,
+    )
     server = uvicorn.Server(config)
     rt._uvicorn_server = server
 

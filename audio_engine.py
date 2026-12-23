@@ -42,18 +42,36 @@ try:
 except Exception:
     pyttsx3 = None
 
-TTS_VOICE = os.getenv("NOVA_TTS_VOICE", "en-US-AvaNeural")
+TTS_VOICE_EN_IN = os.getenv("NOVA_TTS_VOICE_EN", "en-IN-NeerjaExpressiveNeural")
+TTS_VOICE_HI_IN = os.getenv("NOVA_TTS_VOICE_HI", "hi-IN-SwaraNeural")
+TTS_VOICE = TTS_VOICE_EN_IN
 TTS_RATE = os.getenv("NOVA_TTS_RATE", "+4%")
 TTS_PITCH = os.getenv("NOVA_TTS_PITCH", "+0Hz")
-DEFAULT_TTS_VOICE = TTS_VOICE
+DEFAULT_TTS_VOICE = TTS_VOICE_EN_IN
 AUDIO_TEMP_DIR = Path(tempfile.gettempdir()) / "nova_audio"
+
+_HINGLISH_MARKERS = {
+    "hai", "hain", "ho", "karo", "kar", "karna", "kya", "kyu", "kyun", "kaise", "kaisa",
+    "mera", "meri", "mere", "tera", "teri", "aap", "aapka", "aapki", "aapko", "main", "mein",
+    "hum", "nahi", "nahin", "chalao", "chala", "bajao", "baja", "dikhao", "dikha", "batao",
+    "bata", "raha", "rahi", "rahe", "gaya", "gayi", "gaye", "abhi", "aaj", "kal", "bohot",
+    "bahut", "accha", "achha", "theek", "thik", "samajh", "dekho", "suno", "yaar", "bhai",
+    "chahiye", "milega", "hoga", "hogi", "wala", "wali", "wale", "toh", "bhi", "aur", "lekin",
+    "phir", "ab", "ki", "ka", "ke", "ko", "se", "par", "pe", "kijiye", "bhej", "kholo",
+}
+
+_HINGLISH_STRONG_MARKERS = {
+    "karo", "chalao", "bajao", "batao", "dikhao", "nahi", "nahin", "kya", "kaise",
+    "aapka", "aapki", "aapko", "kijiye", "chahiye", "theek", "thik", "accha", "achha",
+    "bahut", "bohot", "raha", "rahi", "gaya", "gayi", "samajh", "kholo", "kyun", "kyu",
+}
 
 LANGUAGE_PROFILES: Dict[str, Dict[str, Any]] = {
     "english": {
         "code": "en",
         "label": "English / Hinglish",
-        "voice": TTS_VOICE,
-        "alt_voice": "en-US-AriaNeural",
+        "voice": TTS_VOICE_EN_IN,
+        "alt_voice": "en-IN-PrabhatNeural",
         "stt_locales": ("en-IN", "hi-IN"),
         "native_script": False,
         "aliases": ("english", "hinglish", "en", "en-in", "indian english", "default"),
@@ -494,13 +512,26 @@ class AudioEngine:
             "native_script": bool(profile["native_script"]),
         }
 
+    def _is_hinglish_or_hindi(self, text: str) -> bool:
+        if _DEVANAGARI_RE.search(text):
+            return True
+        tokens = re.findall(r"[a-zA-Z]+", text.lower())
+        if not tokens:
+            return False
+        if any(t in _HINGLISH_STRONG_MARKERS for t in tokens):
+            return True
+        hits = sum(1 for t in tokens if t in _HINGLISH_MARKERS)
+        return hits >= 2
+
     def _select_effective_voice(self, spoken_text: str) -> str:
         if _JAPANESE_SCRIPT_RE.search(spoken_text):
             return LANGUAGE_PROFILES["japanese"]["voice"]
-        if self.active_language == "hindi":
-            tech_or_num = re.findall(r"\b(?:CPU|RAM|GB|MB|KB|TB|API|URL|GPU|SSD|FPS|HTML|CSS|JS|SQL|JSON|PC|AI|UI|ID|HTTP|HTTPS)\b|\d+", spoken_text)
-            if tech_or_num:
-                return LANGUAGE_PROFILES["english"]["voice"]
+        if self.active_language in ("english", "hindi"):
+            if _DEVANAGARI_RE.search(spoken_text):
+                return TTS_VOICE_HI_IN
+            if self._is_hinglish_or_hindi(spoken_text):
+                return TTS_VOICE_HI_IN
+            return TTS_VOICE_EN_IN
         return self.voice
 
     async def _synthesize_edge_tts(self, text: str, output_path: Path, voice: Optional[str] = None) -> None:

@@ -457,11 +457,6 @@
     const ts = document.createElement('span');
     ts.textContent = msg.timestamp || '';
     meta.append(who, ts);
-    if (msg.model && msg.role !== 'user') {
-      const mod = document.createElement('span');
-      mod.textContent = `• ${msg.model}`;
-      meta.appendChild(mod);
-    }
 
     const body = document.createElement('div');
     body.className = 'msg-body';

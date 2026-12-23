@@ -1,0 +1,44 @@
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-23 19:06:47] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[19:06:47] [INFO] [wake_listener] Wake listener online (wake_mode=OFF, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[19:06:47] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8795
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[19:06:49] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good evening, Boss. How is your day going?
+[19:06:55] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[19:06:55] [INFO] [wake_listener] Wake listener stopped cleanly.
+[19:06:55] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-23 19:12:22] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[19:12:22] [INFO] [wake_listener] Wake listener online (wake_mode=OFF, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[19:12:22] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8796
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[19:12:24] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good evening, Boss. How is your day going?
+[19:12:27] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[19:12:27] [INFO] [wake_listener] Wake listener stopped cleanly.
+[19:12:28] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-23 19:13:13] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[19:13:15] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[19:13:15] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[19:13:17] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good evening, Boss. How is your day going?
+[19:13:38] [INFO] [wake_listener] One-shot wake command captured: 'sexy video today's day today's day'
+[19:13:38] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message. Similarly, direct use of AFC in Models.generate_content_stream is not recommended. Instead, we recommend to use AFC in Chat.send_message_stream.
+[19:13:38] [INFO] [agent_router] Google Search grounding via gemini-3.5-flash-lite unavailable; falling back (ClientError: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check y)
+[19:14:31] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[19:14:34] [INFO] [wake_listener] Wake listener stopped cleanly.
+[19:14:34] [INFO] [audio_engine] Audio engine shut down cleanly.
+[2026-12-23 19:19:22] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\python.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
