@@ -36,6 +36,7 @@ from music_engine import music_engine
 from memory_manager import DB_NAME as MEMORY_DB_NAME
 from memory_manager import get_recent_memories, save_fact
 from nova_events import event_bus
+from nova_store import nova_store, parse_due_datetime, parse_trigger_datetime
 from pc_controller import COMMON_SITES, pc_controller
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
@@ -328,11 +329,18 @@ class AgentRouter:
         def remember_fact(fact: str) -> str:
             router._record_tool("remember_fact", "running", fact)
             save_fact(fact)
+            nova_store.save_memory(fact)
+            router._chat = None
             router._record_tool("remember_fact", "ok", f"Saved: {fact}")
-            return f"Saved to long-term memory: {fact}"
+            return f"Saved to persistent memory: {fact}"
 
         def recall_memories(search_query: str = "", limit: int = 8) -> str:
             router._record_tool("recall_memories", "running", search_query or "recent")
+            store_rows = nova_store.search_memories(search_query, limit=limit)
+            if store_rows:
+                out = "\n".join(f"- [{r['created_at']}] {r['value']}" for r in store_rows)
+                router._record_tool("recall_memories", "ok", f"Returned {len(store_rows)} memories")
+                return out
             rows = search_memories_db(search_query, limit=limit)
             if not rows:
                 router._record_tool("recall_memories", "ok", "No matches")
@@ -772,7 +780,8 @@ class AgentRouter:
     def _create_chat_for_model(self, model_name: str) -> Any:
         assert self.client is not None
         now_str = datetime.datetime.now().strftime("%A, %B %d, %Y %I:%M %p")
-        memories = get_recent_memories(limit=8)
+        store_memories = nova_store.format_memories_for_prompt(limit=15)
+        legacy_memories = get_recent_memories(limit=6)
         recent_history = self._format_recent_history(limit=12)
         lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
         sys_inst = (
@@ -783,7 +792,8 @@ class AgentRouter:
             f"- Active TTS Voice: {lang_profile['voice']}\n"
             f"- Workspace Root: {BASE_DIR}\n"
             f"- Sandbox Directory: {SANDBOX_DIR}\n"
-            f"- Persistent SQLite Memories: {memories or 'None yet'}\n"
+            f"- Persistent Memories (nova_data.db): {store_memories}\n"
+            f"- Additional Legacy Memories: {legacy_memories or 'None'}\n"
             f"- Spotify Mode: {media_controller.get_spotify_status()['mode']}\n\n"
             f"RECENT CONVERSATION HISTORY:\n"
             f"{recent_history}\n"
@@ -947,11 +957,13 @@ class AgentRouter:
         now_str = now_dt.strftime("%A, %B %d, %Y %I:%M %p")
         stamp_str = now_dt.strftime("%Y-%m-%d %H:%M")
         lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        store_memories = nova_store.format_memories_for_prompt(limit=15)
         sys_inst = (
             f"{SYSTEM_INSTRUCTION}\n\n"
             f"CURRENT CONTEXT:\n"
             f"- Local Time: {now_str}\n"
             f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Persistent Memories (nova_data.db): {store_memories}\n"
             f"- Answer ONLY from up-to-date live web search results; do NOT reuse outdated pre-2026 memory counts."
         )
 
@@ -1125,7 +1137,151 @@ class AgentRouter:
         m_dur = re.search(r"\bfor\s+(\d+)\s*(?:s|sec|secs|second|seconds)\b", low)
         dur_val = float(m_dur.group(1)) if m_dur else None
 
-        if any(p in low for p in ("stop screen recording", "stop screen record")):
+        if res is None:
+            m_rem_save = re.match(r"^(?:please\s+)?(?:remember\s+that|yaad\s+rakhna|yaad\s+rakho|save\s+memory(?:\s+that)?)\s+(?P<fact>.+)$", text.strip(), flags=re.IGNORECASE)
+            if m_rem_save:
+                fact = m_rem_save.group("fact").strip(" .!?")
+                if fact:
+                    tool_name = "nova_memory"
+                    if dry_run:
+                        res = {"ok": True, "message": f"[dry_run] save memory: {fact}"}
+                    else:
+                        res = nova_store.save_memory(fact)
+                        self._chat = None
+            elif low in ("show memories", "list memories", "my memories", "what do you remember", "memories"):
+                tool_name = "nova_memory"
+                rows = nova_store.search_memories("", limit=20)
+                if not rows:
+                    res = {"ok": True, "memories": [], "message": "I don't have any saved memories yet, Boss."}
+                else:
+                    res = {"ok": True, "memories": rows, "message": "Saved memories:\n" + "\n".join(f"- {r['value']}" for r in rows)}
+            else:
+                m_recall = re.match(r"^(?:what\s+do\s+you\s+(?:remember|know)\s+about|recall)\s+(?P<topic>.+?)\??$", low)
+                if m_recall:
+                    topic = m_recall.group("topic").strip(" .!?")
+                    tool_name = "nova_memory"
+                    rows = nova_store.search_memories(topic, limit=10)
+                    if not rows:
+                        res = {"ok": True, "memories": [], "message": f"I don't remember anything saved about '{topic}', Boss."}
+                    else:
+                        res = {"ok": True, "memories": rows, "message": f"Here's what I remember about '{topic}':\n" + "\n".join(f"- {r['value']}" for r in rows)}
+                else:
+                    m_forget = re.match(r"^(?:please\s+)?(?:forget(?:\s+about)?|bhool\s+jao|delete\s+memory)\s+(?P<topic>.+)$", low)
+                    if m_forget:
+                        topic = m_forget.group("topic").strip(" .!?")
+                        tool_name = "nova_memory"
+                        if dry_run:
+                            res = {"ok": True, "message": f"[dry_run] forget memory: {topic}"}
+                        else:
+                            res = nova_store.forget_memory(topic)
+                            self._chat = None
+
+        if res is None:
+            m_att_set = (
+                re.match(r"^(?:set\s+)?(?P<sub>[a-z0-9 &_-]+?)\s+attendance(?:\s+to)?\s+(?P<att>\d+)\s*(?:out\s+of|/|of)\s*(?P<tot>\d+)$", low)
+                or re.match(r"^set\s+attendance\s+(?:for\s+)?(?P<sub>[a-z0-9 &_-]+?)\s+(?:to\s+)?(?P<att>\d+)\s*(?:out\s+of|/|of)\s*(?P<tot>\d+)$", low)
+            )
+            if m_att_set:
+                tool_name = "nova_attendance"
+                sub = m_att_set.group("sub").strip()
+                att, tot = int(m_att_set.group("att")), int(m_att_set.group("tot"))
+                res = {"ok": True, "message": f"[dry_run] set {sub} {att}/{tot}"} if dry_run else nova_store.set_attendance(sub, att, tot)
+            else:
+                m_att_add = re.match(r"^(?:i\s+)?attended\s+(?:my\s+)?(?P<sub>[a-z0-9 &_-]+?)(?:\s+(?:lecture|class|today|lec))*$", low)
+                m_att_miss = re.match(r"^(?:i\s+)?(?:missed|skipped)\s+(?:my\s+)?(?P<sub>[a-z0-9 &_-]+?)(?:\s+(?:lecture|class|today|lec))*$", low)
+                if m_att_add:
+                    sub = m_att_add.group("sub").strip()
+                    tool_name = "nova_attendance"
+                    res = {"ok": True, "message": f"[dry_run] attended {sub}"} if dry_run else nova_store.log_attendance(sub, 1, 1)
+                elif m_att_miss:
+                    sub = m_att_miss.group("sub").strip()
+                    tool_name = "nova_attendance"
+                    res = {"ok": True, "message": f"[dry_run] missed {sub}"} if dry_run else nova_store.log_attendance(sub, 0, 1)
+                elif low in ("my attendance", "show attendance", "attendance", "check attendance", "list attendance"):
+                    tool_name = "nova_attendance"
+                    res = nova_store.get_attendance()
+                else:
+                    m_att_skip = re.search(r"how\s+many\s+(?:lectures?|classes?)\s+can\s+i\s+(?:skip|miss|bunk)\s+in\s+(?P<sub>[a-z0-9 &_-]+?)(?:\s+and\b|\?|$)", low)
+                    m_att_check = re.match(r"^(?:check\s+|show\s+)?(?P<sub>[a-z0-9 &_-]+?)\s+attendance$", low)
+                    if m_att_skip:
+                        sub = m_att_skip.group("sub").strip()
+                        tool_name = "nova_attendance"
+                        res = nova_store.get_attendance(sub)
+                    elif m_att_check:
+                        sub = m_att_check.group("sub").strip()
+                        if sub not in ("my", "all", "total", "overall", "check", "show"):
+                            tool_name = "nova_attendance"
+                            res = nova_store.get_attendance(sub)
+
+        if res is None:
+            if any(p in low for p in ("does my week fit", "check my week", "week fit", "is my week", "mera hafta fit")):
+                tool_name = "nova_deadlines"
+                try:
+                    sched_events = load_schedule().get("events", [])
+                except Exception:
+                    sched_events = []
+                res = nova_store.check_week_fit(schedule_events=sched_events)
+            elif low in ("show my deadlines", "show deadlines", "list deadlines", "my deadlines", "deadlines", "upcoming deadlines"):
+                tool_name = "nova_deadlines"
+                res = nova_store.list_deadlines()
+            else:
+                m_dl_done = re.match(r"^(?:mark|complete|finish)\s+(?P<t>.+?)(?:\s+as)?\s*(?:done|completed|finished)?$", low)
+                if m_dl_done and ("done" in low or "complete" in low or "finish" in low) and any(k in low for k in ("assignment", "viva", "project", "deadline", "lab", "exam", "quiz", "submission")):
+                    tool_name = "nova_deadlines"
+                    title_q = m_dl_done.group("t").strip()
+                    res = {"ok": True, "message": f"[dry_run] done {title_q}"} if dry_run else nova_store.complete_deadline(title_q)
+                else:
+                    m_dl_add = re.match(r"^(?:add\s+)?deadline\s+(?P<body>.+)$", text.strip(), flags=re.IGNORECASE)
+                    if m_dl_add:
+                        body_dl = m_dl_add.group("body").strip()
+                        m_hrs = re.search(r"(?:,?\s*takes\s+|,?\s*est\.?\s+|,?\s*for\s+)?(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b", body_dl, flags=re.IGNORECASE)
+                        est_h = float(m_hrs.group(1)) if m_hrs else 2.0
+                        due_dt = parse_due_datetime(body_dl)
+                        title_clean = re.sub(r",?\s*(?:takes|est\.?)\s+\d+(?:\.\d+)?\s*(?:hours?|hrs?|h)\b.*$", "", body_dl, flags=re.IGNORECASE)
+                        title_clean = re.sub(r"\s+due\s+.*$", "", title_clean, flags=re.IGNORECASE)
+                        title_clean = title_clean.strip(" ,.-")
+                        due_iso = due_dt.isoformat() if due_dt else ""
+                        tool_name = "nova_deadlines"
+                        if dry_run:
+                            res = {"ok": True, "message": f"[dry_run] add deadline {title_clean} ({est_h}h)"}
+                        else:
+                            res = nova_store.add_deadline(title_clean, "", due_iso, est_h)
+
+        if res is None:
+            if low in ("list reminders", "show reminders", "my reminders", "show alarms", "list alarms", "my alarms", "reminders", "alarms"):
+                tool_name = "nova_reminders"
+                res = nova_store.list_reminders()
+            else:
+                m_cancel_rem = re.match(r"^(?:cancel|delete|remove)\s+(?:the\s+|my\s+)?(?P<kind>alarm|reminder)(?:\s+(?:for|about|to)?\s*(?P<q>.+))?$", low)
+                if m_cancel_rem:
+                    k = m_cancel_rem.group("kind")
+                    q = (m_cancel_rem.group("q") or "").strip()
+                    tool_name = "nova_reminders"
+                    res = {"ok": True, "message": f"[dry_run] cancel {k} {q}"} if dry_run else nova_store.cancel_reminder(q, kind=k)
+                else:
+                    m_alarm = re.match(r"^(?:set\s+(?:an?\s+)?)?alarm\s+(?:for|at)\s+(?P<body>.+)$", text.strip(), flags=re.IGNORECASE)
+                    m_rem = re.match(r"^(?:please\s+)?remind\s+me\s+(?P<body>.+)$", text.strip(), flags=re.IGNORECASE)
+                    if m_alarm:
+                        body_al = m_alarm.group("body").strip()
+                        trig_dt = parse_trigger_datetime(body_al)
+                        if trig_dt:
+                            m_msg = re.search(r"\b(?:to|for|called|named)\s+([a-zA-Z].+)$", body_al, flags=re.IGNORECASE)
+                            msg_txt = m_msg.group(1).strip() if m_msg else "Wake up / Alarm"
+                            tool_name = "nova_reminders"
+                            res = {"ok": True, "message": f"[dry_run] alarm {trig_dt.isoformat()} {msg_txt}"} if dry_run else nova_store.add_reminder("alarm", msg_txt, trig_dt)
+                    elif m_rem:
+                        body_rm = m_rem.group("body").strip()
+                        trig_dt = parse_trigger_datetime(body_rm)
+                        if trig_dt:
+                            msg_txt = re.sub(r"\bin\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b", "", body_rm, flags=re.IGNORECASE)
+                            msg_txt = re.sub(r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?\b", "", msg_txt, flags=re.IGNORECASE)
+                            msg_txt = re.sub(r"\btomorrow\b|\bkal\b", "", msg_txt, flags=re.IGNORECASE)
+                            msg_txt = re.sub(r"^\s*(?:to|about|that)\s+", "", msg_txt, flags=re.IGNORECASE).strip(" ,.-")
+                            msg_txt = msg_txt or "Reminder"
+                            tool_name = "nova_reminders"
+                            res = {"ok": True, "message": f"[dry_run] reminder {trig_dt.isoformat()} {msg_txt}"} if dry_run else nova_store.add_reminder("reminder", msg_txt, trig_dt)
+
+        if res is None and any(p in low for p in ("stop screen recording", "stop screen record")):
             tool_name = "stop_recording"
             res = {"ok": True, "message": "[dry_run] stop screen recording"} if dry_run else capture_controller.stop_recording("screen")
         elif any(p in low for p in ("stop video recording", "stop video record", "stop webcam recording")) or low == "stop video":

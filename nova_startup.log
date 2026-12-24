@@ -92,3 +92,33 @@ Direct use of automatic function calling (AFC) in Models.generate_content is not
 [19:49:02] [INFO] [music_engine] Music engine shut down cleanly.
 [19:49:04] [INFO] [wake_listener] Wake listener stopped cleanly.
 [19:49:04] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-23 19:56:04] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[19:56:06] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[19:56:06] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[19:56:08] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good evening, Boss. How is your day going?
+[19:56:31] [INFO] [wake_listener] Returning to strict wake-word sleep mode (stop_listening).
+[19:58:13] [INFO] [wake_listener] One-shot wake command captured: '6 play Karan aujala batao'
+[19:58:13] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+[19:58:55] [INFO] [media_router] Playing Karan Aujla inside Nova. (reason=inferred_music, kind=artist_playlist)
+[19:58:57] [INFO] [music_engine] Playing 'Ashke Karan Aujla' inside N.O.V.A. (3 track(s) queued). [source=inbuilt_audio, play_id=1]
+[19:58:57] [INFO] [music_engine] Now playing: 'Ashke Karan Aujla' (2 left in queue).
+[19:59:33] [INFO] [wake_listener] Sleep phrase detected: 'stop listening'
+[19:59:33] [INFO] [wake_listener] Returning to strict wake-word sleep mode (stop_listening).
+[19:59:44] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=chat). No wake word needed.
+[19:59:44] [INFO] [music_engine] Now playing: 'Low Fade Karan Aujla' (1 left in queue).
+[20:00:00] [INFO] [music_engine] Now playing: 'C Walk : Karan Aujla | Mxrci | Karan Aujla Music | New Punjabi Song | Latest Punjabi Song 2026' (0 left in queue).
+[20:00:09] [INFO] [media_router] Playing Softly inside Nova. (reason=inferred_music, kind=track)
+[20:00:17] [INFO] [music_engine] Playing 'Softly' inside N.O.V.A. (5 track(s) queued). [source=inbuilt_audio, play_id=2]
+[20:00:17] [INFO] [music_engine] Now playing: 'Softly' (4 left in queue).
+[20:00:40] [INFO] [music_engine] Music playback stopped.
+[20:01:05] [INFO] [wake_listener] Exit wake phrase detected: 'goodbye Innova crysta'
+[20:01:11] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[20:01:11] [INFO] [music_engine] Music engine shut down cleanly.
+[20:01:11] [INFO] [wake_listener] Wake listener stopped cleanly.
+[20:01:11] [INFO] [audio_engine] Audio engine shut down cleanly.

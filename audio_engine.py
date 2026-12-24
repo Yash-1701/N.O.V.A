@@ -368,6 +368,8 @@ class AudioEngine:
         self._speaking_event = threading.Event()
         self._paused_event = threading.Event()
         self._shutdown_event = threading.Event()
+        self._speech_enabled = threading.Event()
+        self._speech_enabled.set()
         self._tts_thread: Optional[threading.Thread] = None
         self._offline_engine: Any = None
         self._current_file: Optional[Path] = None
@@ -703,6 +705,16 @@ class AudioEngine:
                     except Exception as cb_exc:
                         event_bus.log("WARNING", "audio_engine", "TTS on_done callback failed", cb_exc)
                 self._tts_queue.task_done()
+
+    def set_speech_enabled(self, enabled: bool) -> bool:
+        if enabled:
+            self._speech_enabled.set()
+        else:
+            self._speech_enabled.clear()
+        return self._speech_enabled.is_set()
+
+    def is_speech_enabled(self) -> bool:
+        return self._speech_enabled.is_set()
 
     def is_speaking(self) -> bool:
         return self._speaking_event.is_set()

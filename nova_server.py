@@ -58,8 +58,11 @@ from flash_briefing import get_live_weather, load_schedule
 from media_controller import media_controller
 from music_engine import music_engine
 from nova_events import event_bus
+from nova_store import nova_store
+from notification_utils import show_toast
 from pc_controller import pc_controller
 from smart_home_controller import smart_home_controller
+from sound_utils import play_chime
 from timer_reminder_engine import reminder_engine
 from wake_listener import WakeListener, match_sleep_phrase
 
@@ -119,6 +122,8 @@ class NovaRuntime:
         self._webview_window: Any = None
         self._telemetry_stop = threading.Event()
         self._telemetry_thread: Optional[threading.Thread] = None
+        self._store_stop = threading.Event()
+        self._store_thread: Optional[threading.Thread] = None
         self._dedup_lock = threading.Lock()
         self._recent_requests: Dict[str, float] = {}
         self._dedup_window_s: float = 3.5
@@ -174,6 +179,21 @@ class NovaRuntime:
             name="NOVA_Telemetry",
         )
         self._telemetry_thread.start()
+
+        try:
+            stale = nova_store.clear_stale_reminders(grace_minutes=2)
+            if stale:
+                event_bus.log("INFO", "nova_server", f"Cleared {stale} stale past reminder(s)/alarm(s) on startup.")
+        except Exception as exc:
+            event_bus.log("WARNING", "nova_server", "Failed clearing stale reminders on startup", exc)
+
+        self._store_stop.clear()
+        self._store_thread = threading.Thread(
+            target=self._store_scheduler_loop,
+            daemon=True,
+            name="NOVA_StoreScheduler",
+        )
+        self._store_thread.start()
 
         event_bus.log("INFO", "nova_server", "All Nova subsystems online.")
         event_bus.set_state("idle", "Sleeping — say 'Nova' to wake")
@@ -323,6 +343,48 @@ class NovaRuntime:
             event_bus.log("WARNING", "nova_server", "Weather refresh failed", exc)
             self._cached_weather = "Weather offline"
 
+    def _fire_store_reminder(self, item: Dict[str, Any]) -> None:
+        kind = str(item.get("kind") or "reminder").lower()
+        text = str(item.get("message") or ("Alarm" if kind == "alarm" else "Reminder")).strip()
+        label = "ALARM" if kind == "alarm" else "REMINDER"
+        alert_msg = f"[{label}] {text}"
+        spoken_msg = f"Boss, {kind}: {text}."
+        event_bus.emit_message(
+            "assistant",
+            alert_msg,
+            spoken_text=spoken_msg,
+            tools=[{"name": f"store_{kind}", "status": "ok", "summary": text[:120]}],
+            suggestions=["Show reminders", "Check my week"],
+            model="nova_store",
+            source="scheduler",
+        )
+        event_bus.log("INFO", "nova_server", f"Fired {kind}: {text}")
+        try:
+            show_toast(f"N.O.V.A. {label.title()}", text)
+        except Exception as exc:
+            event_bus.log("WARNING", "nova_server", "Toast notification failed", exc)
+        try:
+            play_chime("timer" if kind == "alarm" else "alert", block=False)
+        except Exception as exc:
+            event_bus.log("WARNING", "nova_server", "Chime playback failed", exc)
+        if self.audio.is_speech_enabled():
+            try:
+                self.audio.speak(spoken_msg, save=False, interrupt=False)
+            except Exception as exc:
+                event_bus.log("WARNING", "nova_server", "Reminder TTS failed", exc)
+
+    def _store_scheduler_loop(self) -> None:
+        while not self._store_stop.is_set():
+            try:
+                due_items = nova_store.pop_due_reminders()
+                for item in due_items:
+                    if self._store_stop.is_set():
+                        break
+                    self._fire_store_reminder(item)
+            except Exception as exc:
+                event_bus.log("WARNING", "nova_server", "Store scheduler poll error", exc)
+            self._store_stop.wait(timeout=10.0)
+
     def _telemetry_loop(self) -> None:
         self._refresh_weather()
         while not self._telemetry_stop.is_set():
@@ -358,6 +420,7 @@ class NovaRuntime:
             self._shutdown_once.set()
 
         event_bus.log("INFO", "nova_server", "Initiating graceful Nova shutdown...")
+        self._store_stop.set()
         self._telemetry_stop.set()
 
         loop = self._ws_loop
@@ -521,11 +584,13 @@ async def api_smart_home_cmd(req: SmartHomeRequest):
 
 @app.get("/api/alerts")
 async def api_alerts():
-    return {"ok": True, "summary": reminder_engine.list_active()}
+    return {"ok": True, "summary": reminder_engine.list_active(), "store": nova_store.list_reminders()}
 
 @app.get("/api/memories")
 async def api_memories(q: str = "", limit: int = 15):
-    return {"ok": True, "memories": search_memories_db(q, limit=limit)}
+    store_rows = nova_store.search_memories(q, limit=limit)
+    legacy_rows = search_memories_db(q, limit=limit)
+    return {"ok": True, "memories": store_rows or legacy_rows, "store_memories": store_rows}
 
 @app.post("/api/code/save")
 async def api_code_save(req: SaveCodeRequest):
@@ -575,6 +640,7 @@ async def websocket_endpoint(ws: WebSocket):
             if mtype == "chat":
                 text = str(msg.get("text", "")).strip()
                 speak = bool(msg.get("speak", True))
+                rt.audio.set_speech_enabled(speak)
                 if text:
                     threading.Thread(
                         target=rt.handle_chat_async,
@@ -588,8 +654,11 @@ async def websocket_endpoint(ws: WebSocket):
                 rt.audio.stop()
             elif mtype == "wake_mode":
                 rt.wake.set_wake_enabled(bool(msg.get("enabled", False)))
+            elif mtype == "tts_mode":
+                rt.audio.set_speech_enabled(bool(msg.get("enabled", True)))
             elif mtype == "hud_ready":
                 speak_pref = bool(msg.get("speak", True))
+                rt.audio.set_speech_enabled(speak_pref)
                 rt.maybe_send_startup_greeting(speak=speak_pref)
             elif mtype == "ping":
                 if not await _safe_ws_send_text(ws, json.dumps({"type": "pong"})):
