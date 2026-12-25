@@ -95,7 +95,8 @@
       </section>
 
 
-      <section class="chat-panel" aria-label="Command Stream">
+      <section class="chat-panel" id="chat-panel" aria-label="Command Stream">
+        <div class="drop-overlay" id="drop-overlay" aria-hidden="true">Drop PDF, DOCX, image, TXT, or CSV to attach</div>
         <div class="chat-stream" id="chat-stream" role="log" aria-live="polite" aria-relevant="additions">
           <div class="empty-state" id="empty-state">
             <h2>Ready for orders, Boss.</h2>
@@ -116,7 +117,26 @@
         </div>
 
 
+        <div class="active-context-bar" id="active-context-bar" hidden aria-label="Active attached file context">
+          <span class="active-context-label" id="active-context-label"></span>
+          <button type="button" class="attach-chip-rm" id="btn-clear-context" aria-label="Clear active file context">&times;</button>
+        </div>
+
+        <div class="attach-preview" id="attach-preview" hidden aria-label="Attached files"></div>
+
         <form id="chat-form" class="composer">
+          <input
+            type="file"
+            id="file-input"
+            class="visually-hidden"
+            multiple
+            accept=".pdf,.docx,.doc,.png,.jpg,.jpeg,.webp,.txt,.csv"
+          >
+          <button type="button" class="btn btn-ghost btn-attach" id="btn-attach" title="Attach PDF, DOCX, image, TXT, or CSV" aria-label="Attach file">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+            </svg>
+          </button>
           <label for="chat-input" class="visually-hidden">Command or message for N.O.V.A.</label>
           <textarea
             id="chat-input"

@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "nova_data.db"
+DEFAULT_MEMORY_TTL_DAYS = 5
 
 _WEEKDAYS = {
     "monday": 0, "mon": 0,
@@ -195,6 +196,28 @@ def derive_memory_key(fact: str) -> str:
         return re.sub(r"\s+", "_", clean.strip())[:40] or "fact"
     return "_".join(tokens[:5])[:48]
 
+def parse_memory_ttl_timedelta(text: str) -> Optional[datetime.timedelta]:
+    low = re.sub(r"\s+", " ", (text or "").lower()).strip()
+    if not low:
+        return None
+    m = re.search(
+        r"\b(?:for\s+)?(\d+(?:\.\d+)?)\s*(min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|din|week|weeks|hafte)\b",
+        low,
+    )
+    if not m:
+        return None
+    val = float(m.group(1))
+    if val <= 0:
+        return None
+    unit = m.group(2)
+    if unit.startswith("min"):
+        return datetime.timedelta(minutes=val)
+    if unit.startswith("h"):
+        return datetime.timedelta(hours=val)
+    if unit.startswith("w") or unit == "hafte":
+        return datetime.timedelta(weeks=val)
+    return datetime.timedelta(days=val)
+
 class NovaStore:
 
     def __init__(self, db_path: Path = DB_PATH) -> None:
@@ -235,16 +258,52 @@ class NovaStore:
                         done INTEGER DEFAULT 0
                     );
                     CREATE TABLE IF NOT EXISTS memories(
-                        id INTEGER PRIMARY KEY,
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
                         key TEXT,
                         value TEXT,
-                        created_at TEXT
+                        tier TEXT NOT NULL DEFAULT 'ttl',
+                        expires_at TEXT NULL,
+                        source TEXT DEFAULT 'explicit',
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS uploads(
+                        id INTEGER PRIMARY KEY,
+                        filename TEXT,
+                        mime_type TEXT,
+                        path TEXT,
+                        local_path TEXT,
+                        gemini_file_uri TEXT,
+                        uploaded_at TEXT
                     );
                     """
                 )
+                existing_mem_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+                if "tier" not in existing_mem_cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'ttl'")
+                if "expires_at" not in existing_mem_cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN expires_at TEXT")
+                if "source" not in existing_mem_cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN source TEXT DEFAULT 'explicit'")
+                stale_ttl_rows = conn.execute(
+                    "SELECT id, created_at FROM memories WHERE tier = 'ttl' AND (expires_at IS NULL OR expires_at = '')"
+                ).fetchall()
+                for mr in stale_ttl_rows:
+                    try:
+                        base_dt = datetime.datetime.fromisoformat(str(mr["created_at"]))
+                    except Exception:
+                        base_dt = datetime.datetime.now()
+                    exp_iso = (base_dt + datetime.timedelta(days=DEFAULT_MEMORY_TTL_DAYS)).replace(microsecond=0).isoformat()
+                    conn.execute("UPDATE memories SET expires_at = ? WHERE id = ?", (exp_iso, int(mr["id"])))
+                existing_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(uploads)").fetchall()}
+                if "local_path" not in existing_cols:
+                    conn.execute("ALTER TABLE uploads ADD COLUMN local_path TEXT")
+                    conn.execute("UPDATE uploads SET local_path = path WHERE local_path IS NULL")
+                if "gemini_file_uri" not in existing_cols:
+                    conn.execute("ALTER TABLE uploads ADD COLUMN gemini_file_uri TEXT DEFAULT ''")
                 conn.commit()
             finally:
                 conn.close()
+        self.purge_expired_memories()
 
     def _now_iso(self) -> str:
         return datetime.datetime.now().replace(microsecond=0).isoformat()
@@ -619,12 +678,84 @@ class NovaStore:
             finally:
                 conn.close()
 
-    def save_memory(self, value: str, key: Optional[str] = None) -> Dict[str, Any]:
+    def purge_expired_memories(self, now: Optional[datetime.datetime] = None) -> int:
+        now_iso = (now or datetime.datetime.now()).replace(microsecond=0).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM memories WHERE tier = 'ttl' AND expires_at IS NOT NULL AND expires_at != '' AND expires_at <= ?",
+                    (now_iso,),
+                )
+                deleted = int(cur.rowcount or 0)
+                conn.commit()
+                return deleted
+            finally:
+                conn.close()
+
+    def _normalize_memory_tier(self, tier: Optional[str]) -> str:
+        t = str(tier or "ttl").lower().strip()
+        if t in ("forever", "permanent", "perm", "always"):
+            return "forever"
+        return "ttl"
+
+    def _normalize_memory_source(self, source: Optional[str]) -> str:
+        s = str(source or "explicit").lower().strip()
+        if s in ("explicit", "auto_context", "upload"):
+            return s
+        return "explicit"
+
+    def _format_expiry_label(self, expires_at: Optional[str]) -> str:
+        if not expires_at:
+            return "forever"
+        try:
+            exp_dt = datetime.datetime.fromisoformat(str(expires_at))
+            delta_s = (exp_dt - datetime.datetime.now()).total_seconds()
+            if delta_s <= 0:
+                return "expiring now"
+            if delta_s < 3600:
+                mins = max(1, int(round(delta_s / 60.0)))
+                return f"expires in {mins}m"
+            if delta_s < 86400:
+                hrs = max(1, int(round(delta_s / 3600.0)))
+                return f"expires in {hrs}h"
+            return f"expires {exp_dt.strftime('%b %d')}"
+        except Exception:
+            return f"expires {str(expires_at)[:10]}"
+
+    def save_memory(
+        self,
+        value: str,
+        key: Optional[str] = None,
+        *,
+        tier: str = "ttl",
+        ttl_days: Optional[float] = None,
+        ttl_delta: Optional[datetime.timedelta] = None,
+        expires_at: Optional[str] = None,
+        source: str = "explicit",
+    ) -> Dict[str, Any]:
         clean_val = re.sub(r"\s+", " ", (value or "").strip(" .!?"))
         if not clean_val:
             return {"ok": False, "message": "Memory content cannot be empty."}
+        self.purge_expired_memories()
         mem_key = (key or derive_memory_key(clean_val)).strip().lower()
-        now_iso = self._now_iso()
+        mem_tier = self._normalize_memory_tier(tier)
+        mem_source = self._normalize_memory_source(source)
+        now_dt = datetime.datetime.now().replace(microsecond=0)
+        now_iso = now_dt.isoformat()
+        if mem_tier == "forever":
+            exp_iso: Optional[str] = None
+        elif expires_at:
+            try:
+                exp_iso = datetime.datetime.fromisoformat(str(expires_at)).replace(microsecond=0).isoformat()
+            except Exception:
+                exp_iso = (now_dt + datetime.timedelta(days=DEFAULT_MEMORY_TTL_DAYS)).isoformat()
+        elif ttl_delta is not None:
+            exp_iso = (now_dt + ttl_delta).replace(microsecond=0).isoformat()
+        else:
+            days = float(DEFAULT_MEMORY_TTL_DAYS if ttl_days is None else ttl_days)
+            days = max(0.01, days)
+            exp_iso = (now_dt + datetime.timedelta(days=days)).replace(microsecond=0).isoformat()
         with self._lock:
             conn = self._connect()
             try:
@@ -635,35 +766,85 @@ class NovaStore:
                 if existing:
                     mid = int(existing["id"])
                     conn.execute(
-                        "UPDATE memories SET key = ?, value = ?, created_at = ? WHERE id = ?",
-                        (mem_key, clean_val, now_iso, mid),
+                        "UPDATE memories SET key = ?, value = ?, tier = ?, expires_at = ?, source = ?, created_at = ? WHERE id = ?",
+                        (mem_key, clean_val, mem_tier, exp_iso, mem_source, now_iso, mid),
                     )
                 else:
                     cur = conn.execute(
-                        "INSERT INTO memories(key, value, created_at) VALUES(?, ?, ?)",
-                        (mem_key, clean_val, now_iso),
+                        "INSERT INTO memories(key, value, tier, expires_at, source, created_at) VALUES(?, ?, ?, ?, ?, ?)",
+                        (mem_key, clean_val, mem_tier, exp_iso, mem_source, now_iso),
                     )
                     mid = int(cur.lastrowid)
                 conn.commit()
             finally:
                 conn.close()
-        return {"ok": True, "id": mid, "key": mem_key, "value": clean_val, "message": f"Got it, Boss — I'll remember: {clean_val}."}
+        if mem_tier == "forever":
+            msg = f"Got it, Boss — I'll remember forever: {clean_val}."
+        else:
+            msg = f"Got it, Boss — saved temporarily ({self._format_expiry_label(exp_iso)}): {clean_val}."
+        return {
+            "ok": True,
+            "id": mid,
+            "key": mem_key,
+            "value": clean_val,
+            "tier": mem_tier,
+            "expires_at": exp_iso,
+            "source": mem_source,
+            "created_at": now_iso,
+            "message": msg,
+        }
 
-    def search_memories(self, query: str = "", limit: int = 20) -> List[Dict[str, Any]]:
+    def promote_memory_to_forever(self, query: str) -> Dict[str, Any]:
         q = (query or "").strip().lower()
+        if not q:
+            return {"ok": False, "updated": 0, "message": "Tell me which memory to keep forever, Boss."}
+        self.purge_expired_memories()
         with self._lock:
             conn = self._connect()
             try:
-                if q:
-                    rows = conn.execute(
-                        "SELECT id, key, value, created_at FROM memories WHERE LOWER(key) LIKE ? OR LOWER(value) LIKE ? ORDER BY id DESC LIMIT ?",
-                        (f"%{q}%", f"%{q}%", int(limit)),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT id, key, value, created_at FROM memories ORDER BY id DESC LIMIT ?",
-                        (int(limit),),
-                    ).fetchall()
+                rows = conn.execute(
+                    "SELECT id, value, tier FROM memories WHERE LOWER(key) LIKE ? OR LOWER(value) LIKE ?",
+                    (f"%{q}%", f"%{q}%"),
+                ).fetchall()
+                if not rows:
+                    return {"ok": False, "updated": 0, "message": f"No active memory matching '{query}' found, Boss."}
+                ids = [(int(r["id"]),) for r in rows]
+                conn.executemany("UPDATE memories SET tier = 'forever', expires_at = NULL WHERE id = ?", ids)
+                conn.commit()
+            finally:
+                conn.close()
+        vals = [str(r["value"]) for r in rows]
+        return {
+            "ok": True,
+            "updated": len(vals),
+            "promoted": vals,
+            "message": f"Promoted {len(vals)} memory item(s) to forever: {'; '.join(vals)}.",
+        }
+
+    def search_memories(self, query: str = "", limit: int = 20, tier: Optional[str] = None) -> List[Dict[str, Any]]:
+        self.purge_expired_memories()
+        q = (query or "").strip().lower()
+        tier_filter = ""
+        if tier:
+            t_low = str(tier).lower().strip()
+            if t_low in ("forever", "permanent", "perm"):
+                tier_filter = "forever"
+            elif t_low in ("ttl", "temp", "temporary", "expiring"):
+                tier_filter = "ttl"
+        sql = "SELECT id, key, value, tier, expires_at, source, created_at FROM memories WHERE 1=1"
+        params: List[Any] = []
+        if tier_filter:
+            sql += " AND tier = ?"
+            params.append(tier_filter)
+        if q:
+            sql += " AND (LOWER(key) LIKE ? OR LOWER(value) LIKE ?)"
+            params.extend([f"%{q}%", f"%{q}%"])
+        sql += " ORDER BY CASE WHEN tier = 'forever' THEN 0 ELSE 1 END ASC, id DESC LIMIT ?"
+        params.append(int(limit))
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(sql, tuple(params)).fetchall()
                 return [dict(r) for r in rows]
             finally:
                 conn.close()
@@ -672,6 +853,7 @@ class NovaStore:
         q = (query or "").strip().lower()
         if not q:
             return {"ok": False, "deleted": 0, "message": "Tell me what topic to forget, Boss."}
+        self.purge_expired_memories()
         with self._lock:
             conn = self._connect()
             try:
@@ -688,10 +870,164 @@ class NovaStore:
                 conn.close()
         return {"ok": True, "deleted": len(rows), "removed": [r["value"] for r in rows], "message": f"Forgot {len(rows)} memory item(s) matching '{query}', Boss."}
 
+    def format_memories_list(self, rows: List[Dict[str, Any]]) -> str:
+        forever_rows = [r for r in rows if r.get("tier") == "forever"]
+        ttl_rows = [r for r in rows if r.get("tier") != "forever"]
+        sections: List[str] = []
+        if forever_rows:
+            sections.append(
+                "Permanent (Forever):\n" + "\n".join(f"- [FOREVER] {r['value']}" for r in forever_rows)
+            )
+        if ttl_rows:
+            sections.append(
+                "Temporary (Auto-Expiring):\n"
+                + "\n".join(
+                    f"- [{self._format_expiry_label(r.get('expires_at'))}, {r.get('source') or 'explicit'}] {r['value']}"
+                    for r in ttl_rows
+                )
+            )
+        return "\n\n".join(sections) if sections else "I don't have any saved memories yet, Boss."
+
     def format_memories_for_prompt(self, limit: int = 15) -> str:
-        items = self.search_memories("", limit=limit)
-        if not items:
+        forever_items = self.search_memories("", limit=limit, tier="forever")
+        ttl_limit = max(5, limit - len(forever_items)) if len(forever_items) < limit else 5
+        ttl_items = self.search_memories("", limit=ttl_limit, tier="ttl")
+        if not forever_items and not ttl_items:
             return "None saved yet."
-        return "; ".join(f"{it['value']}" for it in items)
+        parts: List[str] = []
+        if forever_items:
+            parts.append("Permanent: " + "; ".join(str(it["value"]) for it in forever_items))
+        if ttl_items:
+            parts.append(
+                "Temporary: "
+                + "; ".join(
+                    f"{it['value']} ({self._format_expiry_label(it.get('expires_at'))})" for it in ttl_items
+                )
+            )
+        return " | ".join(parts)
+
+    def _upload_row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        mime = str(d.get("mime_type") or "")
+        d["local_path"] = str(d.get("local_path") or d.get("path") or "")
+        d["gemini_file_uri"] = str(d.get("gemini_file_uri") or "")
+        d["is_image"] = mime.startswith("image/")
+        d["url"] = f"/api/uploads/{d['id']}/file"
+        return d
+
+    def save_upload(self, filename: str, mime_type: str, path: str, gemini_file_uri: str = "") -> Dict[str, Any]:
+        now_iso = self._now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "INSERT INTO uploads(filename, mime_type, path, local_path, gemini_file_uri, uploaded_at) VALUES(?, ?, ?, ?, ?, ?)",
+                    (filename, mime_type, path, path, gemini_file_uri or "", now_iso),
+                )
+                uid = int(cur.lastrowid)
+                conn.commit()
+                row = conn.execute("SELECT * FROM uploads WHERE id = ?", (uid,)).fetchone()
+            finally:
+                conn.close()
+        return {"ok": True, **self._upload_row_to_dict(row)}
+
+    def update_upload_gemini_uri(self, upload_id: int, gemini_file_uri: str) -> None:
+        if not gemini_file_uri:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE uploads SET gemini_file_uri = ? WHERE id = ?",
+                    (gemini_file_uri, int(upload_id)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def get_upload(self, upload_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM uploads WHERE id = ?", (int(upload_id),)).fetchone()
+            finally:
+                conn.close()
+        return self._upload_row_to_dict(row) if row else None
+
+    def get_latest_upload(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM uploads ORDER BY id DESC LIMIT 1").fetchone()
+            finally:
+                conn.close()
+        return self._upload_row_to_dict(row) if row else None
+
+    def get_uploads_by_ids(self, ids: List[int]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for raw_id in ids:
+            try:
+                uid = int(raw_id)
+            except Exception:
+                continue
+            item = self.get_upload(uid)
+            if item and Path(str(item.get("path") or "")).is_file():
+                out.append(item)
+        return out
+
+    def list_uploads(self, limit: int = 25) -> Dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM uploads ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            finally:
+                conn.close()
+        items = [self._upload_row_to_dict(r) for r in rows]
+        if not items:
+            return {"ok": True, "uploads": [], "message": "No files have been uploaded yet, Boss."}
+        lines = [f"- {u['filename']} ({u['mime_type']}, {str(u['uploaded_at'])[:16].replace('T', ' ')})" for u in items]
+        return {"ok": True, "uploads": items, "message": "Uploaded files:\n" + "\n".join(lines)}
+
+    def delete_upload(self, query_or_id: Any, uploads_root: Optional[Path] = None) -> Dict[str, Any]:
+        q_str = str(query_or_id or "").strip()
+        if not q_str:
+            return {"ok": False, "deleted": 0, "message": "Specify which uploaded file to remove, Boss."}
+        with self._lock:
+            conn = self._connect()
+            try:
+                if q_str.isdigit():
+                    rows = conn.execute("SELECT * FROM uploads WHERE id = ?", (int(q_str),)).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM uploads WHERE LOWER(filename) LIKE ? ORDER BY id DESC",
+                        (f"%{q_str.lower()}%",),
+                    ).fetchall()
+                if not rows:
+                    return {"ok": False, "deleted": 0, "message": f"No uploaded file matching '{q_str}', Boss."}
+                ids = [(int(r["id"]),) for r in rows]
+                conn.executemany("DELETE FROM uploads WHERE id = ?", ids)
+                conn.commit()
+            finally:
+                conn.close()
+        removed_names: List[str] = []
+        root_resolved = uploads_root.resolve() if uploads_root else (BASE_DIR / "uploads").resolve()
+        for r in rows:
+            removed_names.append(str(r["filename"]))
+            try:
+                p = Path(str(r["path"])).resolve()
+                if p.is_file() and p.is_relative_to(root_resolved):
+                    p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "deleted": len(removed_names),
+            "removed": removed_names,
+            "removed_ids": [int(r["id"]) for r in rows],
+            "message": f"Removed uploaded file(s): {', '.join(removed_names)}.",
+        }
 
 nova_store = NovaStore()

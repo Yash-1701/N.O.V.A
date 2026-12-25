@@ -4,12 +4,14 @@ import argparse
 import asyncio
 import datetime
 import json
+import mimetypes
 import os
 import re
 import socket
 import sys
 import threading
 import time
+import uuid
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +19,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -67,6 +69,28 @@ from timer_reminder_engine import reminder_engine
 from wake_listener import WakeListener, match_sleep_phrase
 
 UI_DIR = BASE_DIR / "ui"
+UPLOADS_DIR = BASE_DIR / "uploads"
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+ALLOWED_UPLOAD_EXTS = {".pdf", ".docx", ".doc", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".csv"}
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_UPLOAD_MIME_FALLBACKS = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+}
+
+def _sanitize_upload_filename(raw_name: str) -> str:
+    base = Path(raw_name or "file").name
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(base).stem).strip("._-") or "upload"
+    ext = Path(base).suffix.lower()
+    return f"{stem[:60]}{ext}"
 
 def get_time_of_day_greeting(now: Optional[datetime.datetime] = None) -> str:
     dt = now or datetime.datetime.now()
@@ -80,8 +104,9 @@ def get_time_of_day_greeting(now: Optional[datetime.datetime] = None) -> str:
     return "Hey Boss, burning the midnight oil? How is your day going?"
 
 class ChatRequest(BaseModel):
-    text: str
+    text: str = ""
     speak: bool = True
+    attachments: List[int] = []
 
 class WakeModeRequest(BaseModel):
     enabled: bool
@@ -187,6 +212,13 @@ class NovaRuntime:
         except Exception as exc:
             event_bus.log("WARNING", "nova_server", "Failed clearing stale reminders on startup", exc)
 
+        try:
+            purged = nova_store.purge_expired_memories()
+            if purged:
+                event_bus.log("INFO", "nova_server", f"Purged {purged} expired TTL memory item(s) on startup.")
+        except Exception as exc:
+            event_bus.log("WARNING", "nova_server", "Failed purging expired memories on startup", exc)
+
         self._store_stop.clear()
         self._store_thread = threading.Thread(
             target=self._store_scheduler_loop,
@@ -274,13 +306,14 @@ class NovaRuntime:
 
         threading.Thread(target=_worker, daemon=True, name="NOVA_VoiceTurn").start()
 
-    def handle_chat_async(self, text: str, speak: bool = True) -> Dict[str, Any]:
-        if self._is_duplicate_request(text):
+    def handle_chat_async(self, text: str, speak: bool = True, attachments: Optional[List[int]] = None) -> Dict[str, Any]:
+        att_ids = [int(a) for a in (attachments or []) if str(a).isdigit()]
+        if not att_ids and self._is_duplicate_request(text):
             return {"ok": True, "duplicate": True, "exit": False}
         is_sleep = match_sleep_phrase(text)
         if not is_sleep:
             self.wake.touch_session(reason="chat")
-        result = self.agent.process_message(text, source="chat", speak_reply=speak)
+        result = self.agent.process_message(text, source="chat", speak_reply=speak, attachment_ids=att_ids or None)
         if is_sleep or result.get("sleep"):
             self.wake.sleep_session(reason="stop_listening")
         elif result.get("exit"):
@@ -376,6 +409,9 @@ class NovaRuntime:
     def _store_scheduler_loop(self) -> None:
         while not self._store_stop.is_set():
             try:
+                purged = nova_store.purge_expired_memories()
+                if purged:
+                    event_bus.log("INFO", "nova_server", f"Purged {purged} expired TTL memory item(s).")
                 due_items = nova_store.pop_due_reminders()
                 for item in due_items:
                     if self._store_stop.is_set():
@@ -526,8 +562,85 @@ async def api_snapshot():
 @app.post("/api/chat")
 async def api_chat(req: ChatRequest):
     rt = get_runtime()
-    result = await asyncio.to_thread(rt.handle_chat_async, req.text, req.speak)
+    result = await asyncio.to_thread(rt.handle_chat_async, req.text, req.speak, req.attachments)
     return JSONResponse(result)
+
+@app.post("/api/upload")
+async def api_upload(files: List[UploadFile] = File(...)):
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    saved: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for uf in files:
+        orig_name = Path(uf.filename or "upload").name
+        ext = Path(orig_name).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            msg = f"Unsupported file type '{ext or 'unknown'}' for '{orig_name}'."
+            event_bus.log("WARNING", "nova_server", msg)
+            errors.append(msg)
+            continue
+        safe_display = _sanitize_upload_filename(orig_name)
+        stored_name = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}_{safe_display}"
+        dest = (UPLOADS_DIR / stored_name).resolve()
+        if not dest.is_relative_to(UPLOADS_DIR.resolve()):
+            msg = f"Rejected invalid upload path for '{orig_name}'."
+            event_bus.log("ERROR", "nova_server", msg)
+            errors.append(msg)
+            continue
+        try:
+            total = 0
+            with open(dest, "wb") as out_f:
+                while True:
+                    chunk = await uf.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_UPLOAD_BYTES:
+                        raise ValueError("File exceeds 50 MB upload limit.")
+                    out_f.write(chunk)
+            mime = _UPLOAD_MIME_FALLBACKS.get(ext) or uf.content_type or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+            rec = nova_store.save_upload(orig_name, mime, str(dest))
+            saved.append(rec)
+            event_bus.log("INFO", "nova_server", f"Uploaded file '{orig_name}' ({total} bytes, {mime}, id={rec['id']}).")
+        except Exception as exc:
+            if dest.exists():
+                try:
+                    dest.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            msg = f"Upload failed for '{orig_name}': {type(exc).__name__}: {exc}"
+            event_bus.log("ERROR", "nova_server", msg, exc)
+            errors.append(msg)
+    if not saved:
+        return JSONResponse({"ok": False, "attachments": [], "errors": errors, "error": "; ".join(errors) or "No files saved."}, status_code=400)
+    return JSONResponse({"ok": True, "attachments": saved, "errors": errors})
+
+@app.get("/api/uploads")
+async def api_uploads_list():
+    return nova_store.list_uploads()
+
+@app.get("/api/uploads/{upload_id}/file")
+async def api_upload_file(upload_id: int):
+    rec = nova_store.get_upload(upload_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Upload not found")
+    fp = Path(str(rec.get("path") or "")).resolve()
+    if not fp.is_file() or not fp.is_relative_to(UPLOADS_DIR.resolve()):
+        raise HTTPException(status_code=404, detail="Uploaded file missing on disk")
+    return FileResponse(str(fp), media_type=rec.get("mime_type") or "application/octet-stream", filename=rec.get("filename") or fp.name)
+
+@app.delete("/api/uploads/{upload_id}")
+async def api_upload_delete(upload_id: int):
+    rt = get_runtime()
+    res = nova_store.delete_upload(upload_id, uploads_root=UPLOADS_DIR)
+    if res.get("removed_ids"):
+        rm_set = set(res["removed_ids"])
+        rt.agent._last_attachment_ids = [i for i in rt.agent._last_attachment_ids if i not in rm_set]
+        rt.agent._emit_active_uploads()
+    return JSONResponse(res, status_code=200 if res.get("ok") else 404)
+
+@app.post("/api/uploads/clear-context")
+async def api_uploads_clear_context():
+    return get_runtime().agent.clear_active_uploads()
 
 @app.post("/api/talk")
 async def api_talk():
@@ -587,10 +700,23 @@ async def api_alerts():
     return {"ok": True, "summary": reminder_engine.list_active(), "store": nova_store.list_reminders()}
 
 @app.get("/api/memories")
-async def api_memories(q: str = "", limit: int = 15):
-    store_rows = nova_store.search_memories(q, limit=limit)
-    legacy_rows = search_memories_db(q, limit=limit)
-    return {"ok": True, "memories": store_rows or legacy_rows, "store_memories": store_rows}
+async def api_memories(q: str = "", limit: int = 30, tier: str = ""):
+    store_rows = nova_store.search_memories(q, limit=limit, tier=tier or None)
+    forever_rows = [r for r in store_rows if r.get("tier") == "forever"]
+    ttl_rows = [r for r in store_rows if r.get("tier") != "forever"]
+    legacy_rows = [] if tier else search_memories_db(q, limit=limit)
+    return {
+        "ok": True,
+        "memories": store_rows or legacy_rows,
+        "store_memories": store_rows,
+        "forever_memories": forever_rows,
+        "ttl_memories": ttl_rows,
+    }
+
+@app.post("/api/memories/purge")
+async def api_memories_purge():
+    purged = nova_store.purge_expired_memories()
+    return {"ok": True, "purged": purged}
 
 @app.post("/api/code/save")
 async def api_code_save(req: SaveCodeRequest):
@@ -621,6 +747,7 @@ async def websocket_endpoint(ws: WebSocket):
         snap["type"] = "snapshot"
         snap["status"] = rt.build_status_snapshot()
         snap["microphones"] = rt.audio.list_microphones()
+        snap["active_uploads"] = rt.agent.get_active_uploads_meta()
         if not await _safe_ws_send_text(ws, json.dumps(snap, default=str)):
             return
 
@@ -640,11 +767,12 @@ async def websocket_endpoint(ws: WebSocket):
             if mtype == "chat":
                 text = str(msg.get("text", "")).strip()
                 speak = bool(msg.get("speak", True))
+                att_ids = msg.get("attachments") or []
                 rt.audio.set_speech_enabled(speak)
-                if text:
+                if text or att_ids:
                     threading.Thread(
                         target=rt.handle_chat_async,
-                        args=(text, speak),
+                        args=(text, speak, att_ids),
                         daemon=True,
                         name="NOVA_ChatTurn",
                     ).start()

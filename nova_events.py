@@ -100,6 +100,7 @@ class NovaEventBus:
         suggestions: Optional[List[str]] = None,
         model: Optional[str] = None,
         source: str = "chat",
+        attachments: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         msg = {
             "id": f"msg_{int(datetime.datetime.now().timestamp() * 1000)}_{len(self._messages)}",
@@ -110,6 +111,7 @@ class NovaEventBus:
             "suggestions": suggestions or [],
             "model": model,
             "source": source,
+            "attachments": attachments or [],
             "timestamp": self._timestamp(),
         }
         with self._lock:

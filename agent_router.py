@@ -28,6 +28,7 @@ from flash_briefing import (
     get_live_weather,
     load_schedule,
 )
+from home_controller import home_controller
 from interactive_skills import skill_router
 from media_controller import media_controller
 from media_router import open_media as route_open_media
@@ -36,7 +37,13 @@ from music_engine import music_engine
 from memory_manager import DB_NAME as MEMORY_DB_NAME
 from memory_manager import get_recent_memories, save_fact
 from nova_events import event_bus
-from nova_store import nova_store, parse_due_datetime, parse_trigger_datetime
+from nova_store import (
+    DEFAULT_MEMORY_TTL_DAYS,
+    nova_store,
+    parse_due_datetime,
+    parse_memory_ttl_timedelta,
+    parse_trigger_datetime,
+)
 from pc_controller import COMMON_SITES, pc_controller
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
@@ -297,6 +304,7 @@ class AgentRouter:
         self._current_turn_tools: List[Dict[str, Any]] = []
         self._model_cooldowns: Dict[str, float] = {}
         self._grounding_cooldown_until: float = 0.0
+        self._last_attachment_ids: List[int] = []
         self._tools = self._build_tools()
         self._init_client()
 
@@ -326,28 +334,34 @@ class AgentRouter:
     def _build_tools(self) -> List[Callable[..., Any]]:
         router = self
 
-        def remember_fact(fact: str) -> str:
-            router._record_tool("remember_fact", "running", fact)
-            save_fact(fact)
-            nova_store.save_memory(fact)
+        def remember_fact(fact: str, tier: str = "ttl", ttl_days: float = DEFAULT_MEMORY_TTL_DAYS) -> str:
+            mem_tier = "forever" if str(tier or "ttl").lower().strip() in ("forever", "permanent", "perm", "always") else "ttl"
+            router._record_tool("remember_fact", "running", f"[{mem_tier}] {fact}")
+            if mem_tier == "forever":
+                save_fact(fact)
+            res = nova_store.save_memory(fact, tier=mem_tier, ttl_days=ttl_days, source="explicit")
             router._chat = None
-            router._record_tool("remember_fact", "ok", f"Saved: {fact}")
-            return f"Saved to persistent memory: {fact}"
+            router._record_tool("remember_fact", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return str(res.get("message") or f"Saved memory ({mem_tier}): {fact}")
 
-        def recall_memories(search_query: str = "", limit: int = 8) -> str:
-            router._record_tool("recall_memories", "running", search_query or "recent")
-            store_rows = nova_store.search_memories(search_query, limit=limit)
+        def recall_memories(search_query: str = "", limit: int = 8, tier: str = "") -> str:
+            router._record_tool("recall_memories", "running", search_query or tier or "recent")
+            store_rows = nova_store.search_memories(search_query, limit=limit, tier=tier or None)
             if store_rows:
-                out = "\n".join(f"- [{r['created_at']}] {r['value']}" for r in store_rows)
+                out = "\n".join(
+                    f"- [{'FOREVER' if r.get('tier') == 'forever' else nova_store._format_expiry_label(r.get('expires_at'))}] {r['value']}"
+                    for r in store_rows
+                )
                 router._record_tool("recall_memories", "ok", f"Returned {len(store_rows)} memories")
                 return out
-            rows = search_memories_db(search_query, limit=limit)
-            if not rows:
-                router._record_tool("recall_memories", "ok", "No matches")
-                return "No matching memories found."
-            out = "\n".join(f"- [{r['timestamp']}] {r['fact']}" for r in rows)
-            router._record_tool("recall_memories", "ok", f"Returned {len(rows)} facts")
-            return out
+            if not tier:
+                rows = search_memories_db(search_query, limit=limit)
+                if rows:
+                    out = "\n".join(f"- [{r['timestamp']}] {r['fact']}" for r in rows)
+                    router._record_tool("recall_memories", "ok", f"Returned {len(rows)} facts")
+                    return out
+            router._record_tool("recall_memories", "ok", "No matches")
+            return "No matching memories found."
 
         def control_smart_home(command: str) -> str:
             router._record_tool("control_smart_home", "running", command)
@@ -600,10 +614,99 @@ class AgentRouter:
             router._record_tool("pc_power_action", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
+        def tv_power(state: str) -> str:
+            res = home_controller.tv_power(state)
+            router._record_tool("tv_power", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def tv_volume(action: str, steps: int = 1) -> str:
+            res = home_controller.tv_volume(action, steps=steps)
+            router._record_tool("tv_volume", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def tv_switch_source(target: str = "tata_play") -> str:
+            res = home_controller.tv_switch_source(target)
+            router._record_tool("tv_switch_source", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def tv_list_apps(refresh: bool = False) -> str:
+            res = home_controller.tv_list_apps(refresh=refresh)
+            router._record_tool("tv_list_apps", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def tv_open_app(app_name: str) -> str:
+            res = home_controller.tv_open_app(app_name)
+            router._record_tool("tv_open_app", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def tv_search_and_open(query: str, app_name: str = "", auto_play: bool = True) -> str:
+            res = home_controller.tv_search_and_open(query, app_name=app_name.strip() or None, auto_play=auto_play)
+            router._record_tool("tv_search_and_open", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def tv_key(key_name: str) -> str:
+            res = home_controller.tv_key(key_name)
+            router._record_tool("tv_key", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
         def web_open_url(url: str, browser: str = "") -> str:
             res = pc_controller.open_url(url, browser=browser.strip() or None)
             router._record_tool("web_open_url", "ok" if res.get("ok") else "error", res.get("message") or res.get("error", ""))
             return json.dumps(res)
+
+        def nova_add_deadline(title: str, due_text: str = "", est_hours: float = 2.0, subject: str = "") -> str:
+            due_dt = parse_due_datetime(due_text) if due_text else None
+            due_iso = due_dt.isoformat() if due_dt else ""
+            res = nova_store.add_deadline(title=title, subject=subject, due_iso=due_iso, est_hours=est_hours)
+            router._record_tool("nova_add_deadline", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def nova_save_memory(fact: str, tier: str = "ttl", ttl_days: float = DEFAULT_MEMORY_TTL_DAYS) -> str:
+            mem_tier = "forever" if str(tier or "ttl").lower().strip() in ("forever", "permanent", "perm", "always") else "ttl"
+            res = nova_store.save_memory(fact, tier=mem_tier, ttl_days=ttl_days, source="upload")
+            router._chat = None
+            router._record_tool("nova_save_memory", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def nova_add_reminder(message: str, trigger_text: str, kind: str = "reminder") -> str:
+            trig_dt = parse_trigger_datetime(trigger_text)
+            if not trig_dt:
+                trig_dt = parse_due_datetime(trigger_text)
+            if not trig_dt:
+                router._record_tool("nova_add_reminder", "warn", f"Could not parse time: {trigger_text}")
+                return json.dumps({"ok": False, "error": f"Could not parse trigger time '{trigger_text}'."})
+            res = nova_store.add_reminder(kind=kind, message=message, trigger_dt=trig_dt)
+            router._record_tool("nova_add_reminder", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def nova_export_notes(filename: str, content: str) -> str:
+            exports_dir = (BASE_DIR / "exports").resolve()
+            exports_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename or "notes.txt").name).strip("._-") or "notes.txt"
+            ext = Path(safe_name).suffix.lower()
+            if ext not in (".txt", ".md", ".docx", ".csv"):
+                safe_name = f"{safe_name}.txt"
+                ext = ".txt"
+            target = (exports_dir / safe_name).resolve()
+            if not target.is_relative_to(exports_dir):
+                return json.dumps({"ok": False, "error": "Invalid export path."})
+            try:
+                if ext == ".docx":
+                    import docx as _docx
+
+                    doc = _docx.Document()
+                    for line in content.splitlines():
+                        doc.add_paragraph(line)
+                    doc.save(str(target))
+                else:
+                    target.write_text(content, encoding="utf-8")
+                rel = str(target.relative_to(BASE_DIR))
+                router._record_tool("nova_export_notes", "ok", f"Saved {rel}")
+                return json.dumps({"ok": True, "path": rel, "message": f"Exported notes to {rel}."})
+            except Exception as exc:
+                event_bus.log("ERROR", "agent_router", f"nova_export_notes failed for '{safe_name}'", exc)
+                router._record_tool("nova_export_notes", "error", str(exc))
+                return json.dumps({"ok": False, "error": str(exc)})
 
         def list_workspace_files(subdir: str = "") -> str:
             try:
@@ -743,7 +846,18 @@ class AgentRouter:
             pc_clipboard,
             pc_system_stats,
             pc_power_action,
+            tv_power,
+            tv_volume,
+            tv_switch_source,
+            tv_list_apps,
+            tv_open_app,
+            tv_search_and_open,
+            tv_key,
             web_open_url,
+            nova_add_deadline,
+            nova_save_memory,
+            nova_add_reminder,
+            nova_export_notes,
             list_workspace_files,
             read_workspace_file,
             create_file,
@@ -1138,23 +1252,234 @@ class AgentRouter:
         dur_val = float(m_dur.group(1)) if m_dur else None
 
         if res is None:
-            m_rem_save = re.match(r"^(?:please\s+)?(?:remember\s+that|yaad\s+rakhna|yaad\s+rakho|save\s+memory(?:\s+that)?)\s+(?P<fact>.+)$", text.strip(), flags=re.IGNORECASE)
-            if m_rem_save:
-                fact = m_rem_save.group("fact").strip(" .!?")
+            if re.match(r"^(?:please\s+)?(?:(?:turn|switch|power)\s+on\s+(?:the\s+)?(?:samsung\s+)?tv|tv\s+(?:on|chalu)(?:\s+karo|\s+kar)?|(?:samsung\s+)?tv\s+on|tv\s+kholo)$", low):
+                tool_name = "tv_power"
+                res = {"ok": True, "action": "on", "message": "[dry_run] TV power on"} if dry_run else home_controller.tv_power("on")
+            elif re.match(r"^(?:please\s+)?(?:(?:turn|switch|power)\s+off\s+(?:the\s+)?(?:samsung\s+)?tv|close\s+(?:the\s+)?tv|tv\s+(?:off|band)(?:\s+karo|\s+kar)?|(?:samsung\s+)?tv\s+off)$", low):
+                tool_name = "tv_power"
+                res = {"ok": True, "action": "off", "message": "[dry_run] TV power off"} if dry_run else home_controller.tv_power("off")
+            elif re.match(r"^(?:please\s+)?(?:unmute\s+(?:the\s+)?tv|tv\s+unmute(?:\s+karo)?)$", low):
+                tool_name = "tv_volume"
+                res = {"ok": True, "action": "unmute", "message": "[dry_run] TV unmute"} if dry_run else home_controller.tv_volume("unmute")
+            elif re.match(r"^(?:please\s+)?(?:mute\s+(?:the\s+)?tv|tv\s+mute(?:\s+karo)?|tv\s+(?:ki\s+)?(?:awaz|awaaz|sound)\s+band(?:\s+karo)?)$", low):
+                tool_name = "tv_volume"
+                res = {"ok": True, "action": "mute", "message": "[dry_run] TV mute"} if dry_run else home_controller.tv_volume("mute")
+            else:
+                m_tv_vup = (
+                    re.match(r"^(?:please\s+)?(?:increase|turn\s+up|raise|boost)\s+(?:the\s+)?tv\s+volume(?:\s+(?:by|to)\s+(?P<n>\d{1,2}))?$", low)
+                    or re.match(r"^(?:please\s+)?tv\s+volume\s+(?:up|badhao|increase)(?:\s+(?:by\s+)?(?P<n>\d{1,2}))?$", low)
+                    or re.match(r"^(?:please\s+)?tv\s+(?:ki\s+)?(?:awaz|awaaz|sound)\s+badhao(?:\s+(?:by\s+)?(?P<n>\d{1,2}))?$", low)
+                )
+                m_tv_vdn = (
+                    re.match(r"^(?:please\s+)?(?:decrease|lower|turn\s+down|reduce)\s+(?:the\s+)?tv\s+volume(?:\s+(?:by|to)\s+(?P<n>\d{1,2}))?$", low)
+                    or re.match(r"^(?:please\s+)?tv\s+volume\s+(?:down|kam|decrease)(?:\s+(?:by\s+)?(?P<n>\d{1,2}))?$", low)
+                    or re.match(r"^(?:please\s+)?tv\s+(?:ki\s+)?(?:awaz|awaaz|sound)\s+kam(?:\s+karo)?(?:\s+(?:by\s+)?(?P<n>\d{1,2}))?$", low)
+                )
+                if m_tv_vup:
+                    steps = int(m_tv_vup.group("n") or 1)
+                    tool_name = "tv_volume"
+                    res = {"ok": True, "action": "up", "steps": steps, "message": f"[dry_run] TV volume up x{steps}"} if dry_run else home_controller.tv_volume("up", steps=steps)
+                elif m_tv_vdn:
+                    steps = int(m_tv_vdn.group("n") or 1)
+                    tool_name = "tv_volume"
+                    res = {"ok": True, "action": "down", "steps": steps, "message": f"[dry_run] TV volume down x{steps}"} if dry_run else home_controller.tv_volume("down", steps=steps)
+
+        if res is None:
+            if re.search(r"\b(?:tata\s*play|tata\s*sky|set\s*top\s*box)\b", low) and any(k in low for k in ("switch", "change", "open", "chalao", "tv", "input", "source", "go to", "lagao")):
+                tool_name = "tv_switch_source"
+                res = {"ok": True, "target": "tata_play", "message": "[dry_run] TV switch source -> tata_play"} if dry_run else home_controller.tv_switch_source("tata_play")
+            else:
+                m_tv_hdmi = re.match(r"^(?:please\s+)?(?:switch\s+(?:the\s+)?tv\s+to|tv\s+source|change\s+tv\s+source(?:\s+to)?|tv)\s+(?P<src>hdmi\s*[1-4]|source|input)$", low)
+                if m_tv_hdmi:
+                    src = m_tv_hdmi.group("src").replace(" ", "")
+                    tool_name = "tv_switch_source"
+                    res = {"ok": True, "target": src, "message": f"[dry_run] TV switch source -> {src}"} if dry_run else home_controller.tv_switch_source(src)
+                elif low in ("tv hdmi", "tv source", "change tv source", "switch tv source"):
+                    tool_name = "tv_switch_source"
+                    res = {"ok": True, "target": "tata_play", "message": "[dry_run] TV switch source -> tata_play"} if dry_run else home_controller.tv_switch_source("tata_play")
+
+        if res is None and low in ("list tv apps", "show tv apps", "tv apps", "installed tv apps"):
+            tool_name = "tv_list_apps"
+            res = {"ok": True, "message": "[dry_run] TV list apps"} if dry_run else home_controller.tv_list_apps()
+
+        if res is None:
+            raw_tv = text.strip()
+            m_tv_search_app = re.match(
+                r"^(?:please\s+)?(?:search|play|watch|find)\s+(?P<q>.+?)\s+(?:on|in)\s+(?P<app>netflix|prime\s+video|amazon\s+prime|prime|youtube|yt|jiohotstar|hotstar|jiocinema|zee5|sonyliv|spotify)\s+(?:on|in)\s+(?:the\s+)?(?:samsung\s+)?tv\s*[.!?]*$",
+                raw_tv,
+                flags=re.IGNORECASE,
+            )
+            m_tv_search_app_hi = re.match(
+                r"^(?:tv\s+(?:pe|par)\s+)(?P<app>netflix|prime\s+video|amazon\s+prime|prime|youtube|yt|jiohotstar|hotstar|jiocinema|zee5|sonyliv|spotify)\s+(?:me|mein|par|pe)\s+(?P<q>.+?)\s+(?:search|play|chalao|chala)(?:\s+karo)?\s*[.!?]*$",
+                raw_tv,
+                flags=re.IGNORECASE,
+            )
+            m_tv_search = re.match(
+                r"^(?:please\s+)?(?:search|play|watch|find)\s+(?P<q>.+?)\s+(?:on|in)\s+(?:the\s+)?(?:samsung\s+)?tv\s*[.!?]*$",
+                raw_tv,
+                flags=re.IGNORECASE,
+            )
+            m_tv_search_hi = re.match(
+                r"^tv\s+(?:pe|par)\s+(?P<q>.+?)\s+(?:search|play|chalao|chala)(?:\s+karo)?\s*[.!?]*$",
+                raw_tv,
+                flags=re.IGNORECASE,
+            )
+            if m_tv_search_app or m_tv_search_app_hi:
+                m_hit = m_tv_search_app or m_tv_search_app_hi
+                assert m_hit is not None
+                q_tv = m_hit.group("q").strip(" .!?")
+                app_tv = m_hit.group("app").strip()
+                tool_name = "tv_search_and_open"
+                res = (
+                    {"ok": True, "query": q_tv, "app_name": app_tv, "message": f"[dry_run] TV search '{q_tv}' on {app_tv}"}
+                    if dry_run
+                    else home_controller.tv_search_and_open(q_tv, app_name=app_tv)
+                )
+            elif m_tv_search or m_tv_search_hi:
+                m_hit = m_tv_search or m_tv_search_hi
+                assert m_hit is not None
+                q_tv = m_hit.group("q").strip(" .!?")
+                if q_tv.lower() not in ("netflix", "prime video", "amazon prime", "prime", "youtube", "yt", "jiohotstar", "hotstar", "jiocinema", "zee5", "sonyliv", "spotify"):
+                    tool_name = "tv_search_and_open"
+                    res = (
+                        {"ok": True, "query": q_tv, "app_name": None, "message": f"[dry_run] TV search '{q_tv}'"}
+                        if dry_run
+                        else home_controller.tv_search_and_open(q_tv, app_name=None)
+                    )
+
+        if res is None:
+            m_tv_open = (
+                re.match(r"^(?:please\s+)?(?:open|launch|start|play|switch\s+to)\s+(?P<app>netflix|prime\s+video|amazon\s+prime|prime|youtube|yt|jiohotstar|hotstar|jiocinema|zee5|sonyliv|spotify|apple\s+tv|plex)\s+(?:on|in)\s+(?:the\s+)?(?:samsung\s+)?tv$", low)
+                or re.match(r"^(?:please\s+)?switch\s+(?:the\s+)?tv\s+to\s+(?P<app>[a-z0-9 +_-]+?)(?:\s+app)?$", low)
+                or re.match(r"^tv\s+(?:pe|par)\s+(?P<app>[a-z0-9 +_-]+?)\s+(?:chalao|chala|kholo|open\s+karo)$", low)
+            )
+            if m_tv_open:
+                app_tv = m_tv_open.group("app").strip()
+                tool_name = "tv_open_app"
+                res = (
+                    {"ok": True, "app_name": app_tv, "message": f"[dry_run] TV open app {app_tv}"}
+                    if dry_run
+                    else home_controller.tv_open_app(app_tv)
+                )
+
+        if res is None:
+            m_tv_key = (
+                re.match(r"^(?:please\s+)?tv\s+(?P<k>home|back|return|enter|ok|select|up|down|left|right|play|pause|stop)$", low)
+                or re.match(r"^(?:please\s+)?press\s+(?P<k>home|back|return|enter|ok|select|up|down|left|right|play|pause|stop)\s+on\s+(?:the\s+)?tv$", low)
+            )
+            if m_tv_key:
+                k_tv = m_tv_key.group("k").strip()
+                tool_name = "tv_key"
+                res = {"ok": True, "key": k_tv, "message": f"[dry_run] TV key {k_tv}"} if dry_run else home_controller.tv_key(k_tv)
+
+        if res is None:
+            if low in ("clear files", "clear file", "clear attachments", "clear attachment", "clear context", "clear uploaded files", "remove attached files"):
+                tool_name = "nova_uploads"
+                res = {"ok": True, "message": "[dry_run] cleared active file context"} if dry_run else self.clear_active_uploads()
+            elif low in ("show my uploaded files", "show uploaded files", "list uploaded files", "list uploads", "my uploads", "uploaded files", "show uploads"):
+                tool_name = "nova_uploads"
+                res = nova_store.list_uploads()
+            else:
+                m_fgt_up = re.match(r"^(?:please\s+)?(?:forget|delete|remove|clear)\s+(?:the\s+|my\s+)?(?:uploaded\s+file\s+|file\s+)?(?P<fn>[^\s]+\.(?:pdf|docx|doc|png|jpg|jpeg|webp|txt|csv))$", low)
+                if m_fgt_up:
+                    fname = m_fgt_up.group("fn").strip()
+                    tool_name = "nova_uploads"
+                    if dry_run:
+                        res = {"ok": True, "message": f"[dry_run] delete upload {fname}"}
+                    else:
+                        res = nova_store.delete_upload(fname, uploads_root=BASE_DIR / "uploads")
+                        if res.get("removed_ids"):
+                            rm_set = set(res["removed_ids"])
+                            self._last_attachment_ids = [i for i in self._last_attachment_ids if i not in rm_set]
+                            self._emit_active_uploads()
+
+        if res is None:
+            raw_clean = text.strip()
+            m_mem_forever = (
+                re.match(
+                    r"^(?:please\s+)?(?:remember\s+forever|always\s+remember|save\s+permanently|save\s+forever|permanently\s+remember|forever\s+remember|hamesha\s+yaad\s+rakhna|hamesha\s+yaad\s+rakho|yaad\s+rakhna\s+hamesha|yaad\s+rakho\s+hamesha)(?:\s+(?:that|ki))?\s+(?P<fact>.+)$",
+                    raw_clean,
+                    flags=re.IGNORECASE,
+                )
+            )
+            m_mem_promote = re.match(
+                r"^(?:please\s+)?(?:keep|make|promote|mark)\s+(?:the\s+|my\s+)?(?P<topic>.+?)\s+(?:memory\s+)?(?:forever|permanent|as\s+permanent|to\s+forever)$",
+                low,
+            )
+            m_mem_ttl_dur = re.match(
+                r"^(?:please\s+)?(?:remember|keep\s+in\s+mind|save\s+memory)\s+for\s+(?P<dur>\d+(?:\.\d+)?\s*(?:min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|din|week|weeks|hafte))(?:\s+(?:that|ki))?\s+(?P<fact>.+)$",
+                raw_clean,
+                flags=re.IGNORECASE,
+            )
+            m_mem_ttl = re.match(
+                r"^(?:please\s+)?(?:remember\s+temporarily|temporarily\s+remember|remember\s+that|yaad\s+rakhna|yaad\s+rakho|save\s+memory(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?)(?:\s+(?:that|ki))?\s+(?P<fact>.+)$",
+                raw_clean,
+                flags=re.IGNORECASE,
+            )
+            if m_mem_forever:
+                fact = m_mem_forever.group("fact").strip(" .!?")
                 if fact:
                     tool_name = "nova_memory"
                     if dry_run:
-                        res = {"ok": True, "message": f"[dry_run] save memory: {fact}"}
+                        res = {"ok": True, "tier": "forever", "message": f"[dry_run] save forever memory: {fact}"}
                     else:
-                        res = nova_store.save_memory(fact)
+                        save_fact(fact)
+                        res = nova_store.save_memory(fact, tier="forever", source="explicit")
                         self._chat = None
+            elif m_mem_promote:
+                topic = m_mem_promote.group("topic").strip(" .!?")
+                if topic and topic not in ("it", "this", "music", "video", "song"):
+                    tool_name = "nova_memory"
+                    if dry_run:
+                        res = {"ok": True, "tier": "forever", "message": f"[dry_run] promote memory to forever: {topic}"}
+                    else:
+                        res = nova_store.promote_memory_to_forever(topic)
+                        self._chat = None
+            elif m_mem_ttl_dur:
+                dur_txt = m_mem_ttl_dur.group("dur")
+                fact = m_mem_ttl_dur.group("fact").strip(" .!?")
+                td = parse_memory_ttl_timedelta(dur_txt)
+                if fact:
+                    tool_name = "nova_memory"
+                    if dry_run:
+                        res = {"ok": True, "tier": "ttl", "message": f"[dry_run] save ttl memory ({dur_txt}): {fact}"}
+                    else:
+                        res = nova_store.save_memory(fact, tier="ttl", ttl_delta=td, source="explicit")
+                        self._chat = None
+            elif m_mem_ttl:
+                fact = m_mem_ttl.group("fact").strip(" .!?")
+                if fact:
+                    td = None
+                    m_tail_dur = re.search(
+                        r"\s+for\s+(?P<dur>\d+(?:\.\d+)?\s*(?:min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|din|week|weeks|hafte))$",
+                        fact,
+                        flags=re.IGNORECASE,
+                    )
+                    if m_tail_dur:
+                        td = parse_memory_ttl_timedelta(m_tail_dur.group("dur"))
+                        fact = fact[: m_tail_dur.start()].strip(" ,.!?")
+                    tool_name = "nova_memory"
+                    if dry_run:
+                        res = {"ok": True, "tier": "ttl", "message": f"[dry_run] save ttl memory: {fact}"}
+                    else:
+                        res = nova_store.save_memory(fact, tier="ttl", ttl_delta=td, source="explicit")
+                        self._chat = None
+            elif low in ("show permanent memories", "list permanent memories", "show forever memories", "list forever memories", "forever memories", "permanent memories"):
+                tool_name = "nova_memory"
+                rows = nova_store.search_memories("", limit=30, tier="forever")
+                res = {"ok": True, "tier": "forever", "memories": rows, "message": nova_store.format_memories_list(rows) if rows else "No permanent (forever) memories saved yet, Boss."}
+            elif low in ("show temporary memories", "list temporary memories", "show expiring memories", "temporary memories", "ttl memories"):
+                tool_name = "nova_memory"
+                rows = nova_store.search_memories("", limit=30, tier="ttl")
+                res = {"ok": True, "tier": "ttl", "memories": rows, "message": nova_store.format_memories_list(rows) if rows else "No temporary (auto-expiring) memories saved right now, Boss."}
             elif low in ("show memories", "list memories", "my memories", "what do you remember", "memories"):
                 tool_name = "nova_memory"
-                rows = nova_store.search_memories("", limit=20)
-                if not rows:
-                    res = {"ok": True, "memories": [], "message": "I don't have any saved memories yet, Boss."}
-                else:
-                    res = {"ok": True, "memories": rows, "message": "Saved memories:\n" + "\n".join(f"- {r['value']}" for r in rows)}
+                rows = nova_store.search_memories("", limit=30)
+                res = {"ok": True, "memories": rows, "message": nova_store.format_memories_list(rows)}
+            elif low in ("purge expired memories", "clear expired memories", "cleanup memories"):
+                tool_name = "nova_memory"
+                purged = 0 if dry_run else nova_store.purge_expired_memories()
+                res = {"ok": True, "purged": purged, "message": f"Purged {purged} expired temporary memory item(s), Boss."}
             else:
                 m_recall = re.match(r"^(?:what\s+do\s+you\s+(?:remember|know)\s+about|recall)\s+(?P<topic>.+?)\??$", low)
                 if m_recall:
@@ -1164,7 +1489,7 @@ class AgentRouter:
                     if not rows:
                         res = {"ok": True, "memories": [], "message": f"I don't remember anything saved about '{topic}', Boss."}
                     else:
-                        res = {"ok": True, "memories": rows, "message": f"Here's what I remember about '{topic}':\n" + "\n".join(f"- {r['value']}" for r in rows)}
+                        res = {"ok": True, "memories": rows, "message": f"Here's what I remember about '{topic}':\n\n{nova_store.format_memories_list(rows)}"}
                 else:
                     m_forget = re.match(r"^(?:please\s+)?(?:forget(?:\s+about)?|bhool\s+jao|delete\s+memory)\s+(?P<topic>.+)$", low)
                     if m_forget:
@@ -1588,6 +1913,224 @@ class AgentRouter:
             "message": msg,
         }
 
+    def _extract_document_text(self, file_path: Path, ext: str) -> str:
+        ext_low = (ext or file_path.suffix).lower()
+        if ext_low == ".docx":
+            try:
+                import docx as _docx
+            except ImportError as exc:
+                event_bus.log("ERROR", "agent_router", "python-docx is missing; install python-docx to read .docx uploads", exc)
+                raise RuntimeError("python-docx package is missing for .docx extraction.") from exc
+            doc = _docx.Document(str(file_path))
+            parts: List[str] = []
+            for p in doc.paragraphs:
+                txt = (p.text or "").strip()
+                if txt:
+                    parts.append(txt)
+            for t_idx, tbl in enumerate(doc.tables, start=1):
+                rows_txt = []
+                for row in tbl.rows:
+                    cells = [re.sub(r"\s+", " ", (c.text or "").strip()) for c in row.cells]
+                    if any(cells):
+                        rows_txt.append(" | ".join(cells))
+                if rows_txt:
+                    parts.append(f"[Table {t_idx}]\n" + "\n".join(rows_txt))
+            out = "\n".join(parts)
+            return out[:24000] + ("\n... [truncated]" if len(out) > 24000 else "")
+        if ext_low in (".txt", ".csv"):
+            out = file_path.read_text(encoding="utf-8", errors="replace")
+            return out[:24000] + ("\n... [truncated]" if len(out) > 24000 else "")
+        if ext_low == ".doc":
+            raw = file_path.read_bytes()
+            text_runs = re.findall(rb"[ -~\r\n\t]{6,}", raw)
+            out = "\n".join(r.decode("ascii", errors="ignore").strip() for r in text_runs[:200])
+            if out.strip():
+                return out[:18000]
+            return "[Legacy .doc binary format — convert to .docx or .pdf for full fidelity.]"
+        return ""
+
+    def _references_recent_upload(self, text: str) -> bool:
+        low = text.lower()
+        return any(
+            k in low
+            for k in (
+                "this pdf", "that pdf", "the pdf", "my timetable", "this timetable",
+                "this doc", "that doc", "this document", "that document",
+                "this image", "that image", "this photo", "that photo", "this picture",
+                "this file", "that file", "uploaded file", "attached file",
+                "from this doc", "from this pdf", "according to my timetable",
+                "is pdf", "is photo", "is image", "is file", "is document",
+            )
+        )
+
+    def get_active_uploads_meta(self) -> List[Dict[str, Any]]:
+        rows = nova_store.get_uploads_by_ids(self._last_attachment_ids) if self._last_attachment_ids else []
+        return [
+            {
+                "id": int(r["id"]),
+                "filename": str(r["filename"]),
+                "mime_type": str(r["mime_type"]),
+                "is_image": bool(r.get("is_image")),
+                "url": str(r.get("url") or ""),
+            }
+            for r in rows
+        ]
+
+    def _emit_active_uploads(self) -> None:
+        event_bus.emit("active_uploads", {"uploads": self.get_active_uploads_meta()})
+
+    def clear_active_uploads(self) -> Dict[str, Any]:
+        had = len(self._last_attachment_ids)
+        self._last_attachment_ids = []
+        self._emit_active_uploads()
+        if had:
+            return {"ok": True, "cleared": had, "message": f"Cleared {had} active attached file(s) from context, Boss."}
+        return {"ok": True, "cleared": 0, "message": "No active attached files in context, Boss."}
+
+    def _call_gemini_multimodal(self, prompt: str, attachments: List[Dict[str, Any]]) -> Tuple[str, str]:
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+
+        contents: List[Any] = []
+        text_blocks: List[str] = []
+        names: List[str] = []
+        inline_limit = 20 * 1024 * 1024
+
+        for att in attachments:
+            fp = Path(str(att.get("local_path") or att.get("path") or ""))
+            fname = str(att.get("filename") or fp.name)
+            mime = str(att.get("mime_type") or "")
+            uid = int(att["id"]) if att.get("id") is not None else None
+            ext = fp.suffix.lower()
+            if not fp.is_file():
+                event_bus.log("WARNING", "agent_router", f"Attached file missing on disk: {fp}")
+                continue
+            names.append(fname)
+            if ext in (".png", ".jpg", ".jpeg", ".webp") or mime.startswith("image/"):
+                size = fp.stat().st_size
+                if size <= inline_limit:
+                    contents.append(types.Part.from_bytes(data=fp.read_bytes(), mime_type=mime or "image/png"))
+                else:
+                    up = self.client.files.upload(file=str(fp))
+                    contents.append(up)
+                    uri = str(getattr(up, "uri", "") or getattr(up, "name", "") or "")
+                    if uid is not None and uri:
+                        nova_store.update_upload_gemini_uri(uid, uri)
+            elif ext == ".pdf" or mime == "application/pdf":
+                size = fp.stat().st_size
+                if size <= inline_limit:
+                    contents.append(types.Part.from_bytes(data=fp.read_bytes(), mime_type="application/pdf"))
+                else:
+                    up = self.client.files.upload(file=str(fp))
+                    contents.append(up)
+                    uri = str(getattr(up, "uri", "") or getattr(up, "name", "") or "")
+                    if uid is not None and uri:
+                        nova_store.update_upload_gemini_uri(uid, uri)
+            elif ext in (".docx", ".doc", ".txt", ".csv"):
+                extracted = self._extract_document_text(fp, ext)
+                text_blocks.append(f"[Attached document: {fname}]\n{extracted}")
+            else:
+                raise RuntimeError(f"Unsupported attachment type '{ext}' for '{fname}'.")
+
+        if not contents and not text_blocks:
+            raise RuntimeError("No readable attachment data could be loaded.")
+
+        combined_prompt = prompt
+        if text_blocks:
+            combined_prompt = "\n\n".join(text_blocks) + "\n\nUser request: " + prompt
+        contents.append(combined_prompt)
+
+        now_str = datetime.datetime.now().strftime("%A, %B %d, %Y %I:%M %p")
+        store_memories = nova_store.format_memories_for_prompt(limit=15)
+        lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        sys_inst = (
+            f"{SYSTEM_INSTRUCTION}\n\n"
+            f"CURRENT CONTEXT:\n"
+            f"- Local Time: {now_str}\n"
+            f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Persistent Memories (nova_data.db): {store_memories}\n"
+            f"- Active attached file(s): {', '.join(names)}\n"
+            f"- FILE-TO-ACTION TOOLS: When asked to save deadlines/schedule dates, call `nova_add_deadline`. "
+            f"When asked to remember key details (rooms, professors, rules), call `nova_save_memory` (defaults to 5-day TTL with source='upload'; pass tier='forever' only if Boss asks to save permanently). "
+            f"When asked to set reminders/alarms from events in the file, call `nova_add_reminder`. "
+            f"When asked to export/save notes, Q&A banks, or flashcards locally, call `nova_export_notes`."
+        )
+
+        self._record_tool("multimodal_upload", "ok", f"Loaded {', '.join(names)[:120]}")
+        low_p = prompt.lower()
+        file_action_tools = [
+            t for t in self._tools
+            if getattr(t, "__name__", "") in ("nova_add_deadline", "nova_save_memory", "nova_add_reminder", "nova_export_notes")
+        ]
+        tool_map = {getattr(t, "__name__", ""): t for t in file_action_tools}
+        force_tool_names: List[str] = []
+        if any(k in low_p for k in ("add", "save", "track", "tracker", "insert", "log")) and any(k in low_p for k in ("deadline", "deadlines", "assignment", "assignments", "due", "exam", "exams", "submission")):
+            force_tool_names.append("nova_add_deadline")
+        if any(k in low_p for k in ("remember", "save", "store")) and any(k in low_p for k in ("fact", "facts", "memory", "memories", "detail", "details", "room", "professor", "rule", "rules")):
+            force_tool_names.append("nova_save_memory")
+        if any(k in low_p for k in ("remind", "reminder", "reminders", "alarm", "alarms", "notify")):
+            force_tool_names.append("nova_add_reminder")
+        if any(k in low_p for k in ("export", "save notes", "save as .txt", "save as .docx", "save as txt", "save as docx", "write to file")):
+            force_tool_names.append("nova_export_notes")
+
+        errors: List[str] = []
+        for model_name in MODEL_CHAIN:
+            if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                continue
+            try:
+                cfg_kwargs: Dict[str, Any] = {
+                    "system_instruction": sys_inst,
+                    "tools": file_action_tools,
+                    "temperature": 0.2,
+                }
+                if force_tool_names:
+                    cfg_kwargs["tool_config"] = types.ToolConfig(
+                        function_calling_config=types.FunctionCallingConfig(
+                            mode="ANY",
+                            allowed_function_names=force_tool_names,
+                        )
+                    )
+                    cfg_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
+                resp = self.client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+                fcalls = list(getattr(resp, "function_calls", None) or [])
+                if fcalls:
+                    exec_outputs: List[str] = []
+                    for fc in fcalls:
+                        fn_name = str(getattr(fc, "name", "") or "")
+                        fn_args = dict(getattr(fc, "args", None) or {})
+                        fn = tool_map.get(fn_name)
+                        if fn is not None:
+                            out_json = fn(**fn_args)
+                            try:
+                                parsed_out = json.loads(out_json)
+                                exec_outputs.append(str(parsed_out.get("message") or out_json))
+                            except Exception:
+                                exec_outputs.append(str(out_json))
+                    if exec_outputs:
+                        summary = "\n".join(f"- {line}" for line in exec_outputs)
+                        spoken = exec_outputs[0] if len(exec_outputs) == 1 else f"Done, Boss — executed {len(exec_outputs)} action(s) from your file."
+                        return (
+                            f"Done, Boss:\n{summary}\n\n"
+                            f"SPOKEN: {spoken}\n"
+                            f"SUGGESTIONS: Does my week fit? | Show my deadlines | Clear files"
+                        ), model_name
+                txt = (resp.text or "").strip()
+                if txt:
+                    return txt, model_name
+                raise RuntimeError(f"Model {model_name} returned empty multimodal text.")
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{model_name} -> {err_str}")
+                event_bus.log("WARNING", "agent_router", f"Multimodal call via {model_name} failed", exc)
+                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
+                    self._model_cooldowns[model_name] = time.time() + 60.0
+                continue
+        raise RuntimeError("All Gemini models failed for attachment: " + " | ".join(errors))
+
     def process_message(
         self,
         user_text: str,
@@ -1595,10 +2138,26 @@ class AgentRouter:
         source: str = "chat",
         speak_reply: bool = True,
         dry_run_media: bool = False,
+        attachment_ids: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
-        text = user_text.strip()
+        text = (user_text or "").strip()
+        active_att_ids = [int(i) for i in (attachment_ids or []) if str(i).isdigit()]
+        if not text and active_att_ids:
+            text = "Summarize and describe the attached file(s)."
         if not text:
             return {"ok": False, "error": "Empty message."}
+
+        explicit_attachments = nova_store.get_uploads_by_ids(active_att_ids) if active_att_ids else []
+        att_meta_for_ui = [
+            {
+                "id": a["id"],
+                "filename": a["filename"],
+                "mime_type": a["mime_type"],
+                "is_image": bool(a.get("is_image")),
+                "url": a.get("url", ""),
+            }
+            for a in explicit_attachments
+        ]
 
         if is_exit_command(text):
             return {
@@ -1642,7 +2201,7 @@ class AgentRouter:
                 "message": msg,
             }
 
-        event_bus.emit_message("user", text, source=source)
+        event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
 
         with self._lock:
             self._current_turn_tools = []
@@ -1748,7 +2307,7 @@ class AgentRouter:
                     "message": msg,
                 }
 
-            fast_sys = self.try_fast_system_dispatch(
+            fast_sys = None if explicit_attachments else self.try_fast_system_dispatch(
                 text,
                 source=source,
                 speak_reply=speak_reply,
@@ -1757,7 +2316,7 @@ class AgentRouter:
             if fast_sys is not None:
                 return fast_sys
 
-            fast_media = self.try_fast_media_dispatch(
+            fast_media = None if explicit_attachments else self.try_fast_media_dispatch(
                 text,
                 source=source,
                 speak_reply=speak_reply,
@@ -1767,7 +2326,27 @@ class AgentRouter:
                 return fast_media
 
             try:
-                if self._needs_live_grounding(text):
+                turn_attachments = explicit_attachments
+                if turn_attachments:
+                    merged_ids = list(dict.fromkeys([*self._last_attachment_ids, *[int(a["id"]) for a in turn_attachments]]))
+                    self._last_attachment_ids = merged_ids
+                    turn_attachments = nova_store.get_uploads_by_ids(self._last_attachment_ids)
+                    self._emit_active_uploads()
+                elif self._last_attachment_ids:
+                    turn_attachments = nova_store.get_uploads_by_ids(self._last_attachment_ids)
+                    if not turn_attachments:
+                        self._last_attachment_ids = []
+                        self._emit_active_uploads()
+                elif self._references_recent_upload(text):
+                    latest = nova_store.get_latest_upload()
+                    if latest and Path(str(latest.get("local_path") or latest.get("path") or "")).is_file():
+                        turn_attachments = [latest]
+                        self._last_attachment_ids = [int(latest["id"])]
+                        self._emit_active_uploads()
+
+                if turn_attachments and not self._needs_live_grounding(text):
+                    raw_reply, used_model = self._call_gemini_multimodal(text, turn_attachments)
+                elif self._needs_live_grounding(text):
                     raw_reply, used_model = self._call_gemini_grounded(text)
                 else:
                     raw_reply, used_model = self._call_gemini_with_fallback(text)

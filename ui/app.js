@@ -12,6 +12,13 @@
     stateDetail: $('state-detail'),
     transcript: $('transcript-text'),
     chatStream: $('chat-stream'),
+    chatPanel: $('chat-panel'),
+    attachPreview: $('attach-preview'),
+    activeContextBar: $('active-context-bar'),
+    activeContextLabel: $('active-context-label'),
+    btnClearContext: $('btn-clear-context'),
+    btnAttach: $('btn-attach'),
+    fileInput: $('file-input'),
     emptyState: $('empty-state'),
     chatForm: $('chat-form'),
     chatInput: $('chat-input'),
@@ -62,6 +69,8 @@
     artifacts: [],
     activeArtifactId: null,
     pendingConfirmId: null,
+    pendingAttachments: [],
+    activeUploads: [],
     reconnectTimer: null,
   };
 
@@ -463,6 +472,36 @@
     renderRichText(body, msg.text);
     card.append(meta, body);
 
+    const attList = msg.attachments || [];
+    if (attList.length) {
+      const attWrap = document.createElement('div');
+      attWrap.className = 'msg-attachments';
+      attList.forEach((a) => {
+        if (a.is_image && a.url) {
+          const link = document.createElement('a');
+          link.href = a.url;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.title = a.filename || 'image';
+          const img = document.createElement('img');
+          img.src = a.url;
+          img.alt = a.filename || 'attached image';
+          img.className = 'msg-thumb';
+          link.appendChild(img);
+          attWrap.appendChild(link);
+        } else {
+          const pill = document.createElement('a');
+          pill.className = 'msg-att-pill';
+          pill.href = a.url || '#';
+          pill.target = '_blank';
+          pill.rel = 'noopener';
+          pill.textContent = `${fileTypeBadge(a.filename)} ${a.filename || 'file'}`;
+          attWrap.appendChild(pill);
+        }
+      });
+      card.appendChild(attWrap);
+    }
+
     const toolList = msg.actions || msg.tools || [];
     if (toolList.length) {
       const row = document.createElement('div');
@@ -711,6 +750,128 @@
 
 
 
+  function fileTypeBadge(filename) {
+    const ext = String(filename || '').split('.').pop().toLowerCase();
+    if (ext === 'pdf') return '[PDF]';
+    if (ext === 'docx' || ext === 'doc') return '[DOC]';
+    if (['png', 'jpg', 'jpeg', 'webp'].includes(ext)) return '[IMG]';
+    if (ext === 'csv') return '[CSV]';
+    if (ext === 'txt') return '[TXT]';
+    return '[FILE]';
+  }
+
+  function renderActiveContext(list) {
+    state.activeUploads = Array.isArray(list) ? list : [];
+    if (!els.activeContextBar || !els.activeContextLabel) return;
+    if (!state.activeUploads.length) {
+      els.activeContextLabel.textContent = '';
+      els.activeContextBar.hidden = true;
+      return;
+    }
+    const names = state.activeUploads.map((u) => `${fileTypeBadge(u.filename)} ${u.filename}`).join(', ');
+    els.activeContextLabel.textContent = `Active context: ${names}`;
+    els.activeContextBar.hidden = false;
+  }
+
+  if (els.btnClearContext) {
+    els.btnClearContext.addEventListener('click', () => {
+      fetch('/api/uploads/clear-context', { method: 'POST' })
+        .then(() => renderActiveContext([]))
+        .catch((err) => appendLog({ level: 'ERROR', source: 'upload', message: String(err) }));
+    });
+  }
+
+  function renderPendingAttachments() {
+    els.attachPreview.textContent = '';
+    if (!state.pendingAttachments.length) {
+      els.attachPreview.hidden = true;
+      return;
+    }
+    els.attachPreview.hidden = false;
+    state.pendingAttachments.forEach((att) => {
+      const chip = document.createElement('span');
+      chip.className = 'attach-chip';
+      const label = document.createElement('span');
+      label.className = 'attach-chip-name';
+      label.textContent = `${fileTypeBadge(att.filename)} ${att.filename}`;
+      label.title = att.filename;
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'attach-chip-rm';
+      rm.setAttribute('aria-label', `Remove ${att.filename}`);
+      rm.textContent = '×';
+      rm.addEventListener('click', () => {
+        state.pendingAttachments = state.pendingAttachments.filter((x) => x.id !== att.id);
+        renderPendingAttachments();
+      });
+      chip.append(label, rm);
+      els.attachPreview.appendChild(chip);
+    });
+  }
+
+  async function uploadFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const fd = new FormData();
+    files.forEach((f) => fd.append('files', f));
+    try {
+      const resp = await fetch('/api/upload', { method: 'POST', body: fd });
+      const data = await resp.json();
+      if (!data.ok) {
+        const errText = data.error || (data.errors || []).join('; ') || 'Upload failed.';
+        appendLog({ level: 'ERROR', source: 'upload', message: errText });
+        return;
+      }
+      if (data.errors && data.errors.length) {
+        data.errors.forEach((e) => appendLog({ level: 'WARNING', source: 'upload', message: e }));
+      }
+      (data.attachments || []).forEach((att) => {
+        if (!state.pendingAttachments.some((x) => x.id === att.id)) {
+          state.pendingAttachments.push(att);
+        }
+      });
+      renderPendingAttachments();
+    } catch (err) {
+      appendLog({ level: 'ERROR', source: 'upload', message: `Upload request failed: ${err}` });
+    }
+  }
+
+  if (els.btnAttach && els.fileInput) {
+    els.btnAttach.addEventListener('click', () => els.fileInput.click());
+    els.fileInput.addEventListener('change', () => {
+      if (els.fileInput.files && els.fileInput.files.length) {
+        uploadFiles(els.fileInput.files);
+      }
+      els.fileInput.value = '';
+    });
+  }
+
+  if (els.chatPanel) {
+    let dragDepth = 0;
+    els.chatPanel.addEventListener('dragenter', (ev) => {
+      ev.preventDefault();
+      dragDepth += 1;
+      els.chatPanel.classList.add('drag-over');
+    });
+    els.chatPanel.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+    });
+    els.chatPanel.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) {
+        els.chatPanel.classList.remove('drag-over');
+      }
+    });
+    els.chatPanel.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      dragDepth = 0;
+      els.chatPanel.classList.remove('drag-over');
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+        uploadFiles(ev.dataTransfer.files);
+      }
+    });
+  }
+
   function sendWs(payload) {
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
       state.ws.send(JSON.stringify(payload));
@@ -719,16 +880,17 @@
     return false;
   }
 
-  async function sendChat(text) {
-    const clean = text.trim();
+  async function sendChat(text, attIdsOverride) {
+    const attIds = Array.isArray(attIdsOverride) ? attIdsOverride : [];
+    const clean = text.trim() || (attIds.length ? 'Summarize and describe the attached file(s).' : '');
     if (!clean) return;
     const speak = els.ttsToggle.checked;
-    if (!sendWs({ type: 'chat', text: clean, speak })) {
+    if (!sendWs({ type: 'chat', text: clean, speak, attachments: attIds })) {
       try {
         await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: clean, speak }),
+          body: JSON.stringify({ text: clean, speak, attachments: attIds }),
         });
       } catch (err) {
         appendLog({ level: 'ERROR', source: 'ui', message: `Chat send failed: ${err}` });
@@ -739,9 +901,12 @@
   els.chatForm.addEventListener('submit', (event) => {
     event.preventDefault();
     const val = els.chatInput.value;
-    if (!val.trim()) return;
+    const attIds = state.pendingAttachments.map((a) => a.id);
+    if (!val.trim() && !attIds.length) return;
     els.chatInput.value = '';
-    sendChat(val);
+    state.pendingAttachments = [];
+    renderPendingAttachments();
+    sendChat(val, attIds);
   });
 
 
@@ -809,6 +974,10 @@
         if (ev.pending_confirmations && ev.pending_confirmations.length) {
           openConfirm(ev.pending_confirmations[0]);
         }
+        renderActiveContext(ev.active_uploads || []);
+        break;
+      case 'active_uploads':
+        renderActiveContext(ev.uploads || []);
         break;
       case 'state':
         setHudState(ev.state, ev.detail);
