@@ -118,6 +118,63 @@ SLEEP_PHRASES = (
 
 SLEEP_CONFIRMATION = "Going to sleep, Boss. Say Nova when you need me."
 
+REPEAT_PHRASES = (
+    "repeat",
+    "repeat that",
+    "repeat last",
+    "repeat last answer",
+    "repeat please",
+    "say that again",
+    "say again",
+    "phir se bolo",
+    "phir se bol",
+    "phir se batao",
+    "fir se bolo",
+    "fir se bol",
+    "dobara bolo",
+    "dobara batao",
+    "ek baar aur bolo",
+)
+
+CANCEL_PHRASES = (
+    "cancel",
+    "cancel search",
+    "cancel that",
+    "cancel it",
+    "cancel request",
+    "stop search",
+    "abort search",
+    "never mind",
+    "nevermind",
+    "chhod do",
+    "chhodo",
+    "chod do",
+    "rehne do",
+    "rehnde",
+    "ruk jao",
+    "ruk ja",
+    "leave it",
+    "forget it",
+)
+
+def match_repeat_phrase(text: str) -> bool:
+    clean = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        return False
+    clean = re.sub(r"^(?:hey\s+|ok\s+|okay\s+|hi\s+|hello\s+)?(?:nova|innova|inova|noah)\s+", "", clean).strip()
+    clean = re.sub(r"\s+(?:please|pls|boss|yaar|bhai)$", "", clean).strip()
+    return clean in REPEAT_PHRASES
+
+def match_cancel_phrase(text: str) -> bool:
+    clean = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        return False
+    clean = re.sub(r"^(?:hey\s+|ok\s+|okay\s+|hi\s+|hello\s+)?(?:nova|innova|inova|noah)\s+", "", clean).strip()
+    clean = re.sub(r"\s+(?:please|pls|boss|yaar|bhai)$", "", clean).strip()
+    return clean in CANCEL_PHRASES
+
 def match_sleep_phrase(text: str) -> bool:
     clean = re.sub(r"[^\w\s]", " ", (text or "").lower())
     clean = re.sub(r"\s+", " ", clean).strip()
@@ -473,7 +530,7 @@ class WakeListener:
                         if orig_stream is not None:
                             meter = _LevelMeterStream(
                                 orig_stream,
-                                is_muted_fn=lambda: self.audio.is_speaking() or not self.session_active,
+                                is_muted_fn=lambda: (self.audio.is_speaking() and not self.audio.is_paused()) or not self.session_active,
                             )
                             source_cm.stream = meter
                         audio = recognizer.listen(
@@ -599,6 +656,20 @@ class WakeListener:
             event_bus.emit_transcript(clean, language=language, final=True)
             event_bus.log("INFO", "wake_listener", f"Exit phrase during speech: '{clean}'")
             self.on_shutdown()
+            return True
+
+        if match_cancel_phrase(clean):
+            event_bus.emit_transcript(clean, language=language, final=True)
+            event_bus.log("INFO", "wake_listener", f"Cancel phrase during speech: '{clean}'")
+            self.audio.cancel_active(silent=True)
+            self._dispatch_command(clean, "voice_barge_in")
+            return True
+
+        if match_repeat_phrase(clean):
+            event_bus.emit_transcript(clean, language=language, final=True)
+            event_bus.log("INFO", "wake_listener", f"Repeat phrase during speech: '{clean}'")
+            self.audio.cancel_active(silent=True)
+            self._dispatch_command(clean, "voice_barge_in")
             return True
 
         if match_hard_stop(clean):
@@ -748,6 +819,12 @@ class WakeListener:
 
             if in_active_session:
                 cleaned = self._strip_wake_word(text) if self._is_wake(text) else text
+                if cleaned and match_cancel_phrase(cleaned):
+                    event_bus.emit_transcript(cleaned, language=result.get("language", ""), final=True)
+                    event_bus.log("INFO", "wake_listener", f"Cancel phrase detected: '{cleaned}'")
+                    self.audio.cancel_active(silent=True)
+                    self._dispatch_command(cleaned, "voice_session")
+                    continue
                 if cleaned and match_sleep_phrase(cleaned):
                     event_bus.emit_transcript(cleaned, language=result.get("language", ""), final=True)
                     event_bus.log("INFO", "wake_listener", f"Sleep phrase detected: '{cleaned}'")

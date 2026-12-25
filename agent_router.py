@@ -47,7 +47,13 @@ from nova_store import (
 from pc_controller import COMMON_SITES, pc_controller
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
-from wake_listener import SLEEP_CONFIRMATION, match_greeting_reply, match_sleep_phrase
+from wake_listener import (
+    SLEEP_CONFIRMATION,
+    match_cancel_phrase,
+    match_greeting_reply,
+    match_repeat_phrase,
+    match_sleep_phrase,
+)
 
 load_dotenv()
 
@@ -305,8 +311,156 @@ class AgentRouter:
         self._model_cooldowns: Dict[str, float] = {}
         self._grounding_cooldown_until: float = 0.0
         self._last_attachment_ids: List[int] = []
+        self.last_reply_text: str = ""
+        self.last_reply_markdown: str = ""
+        self._req_lock = threading.Lock()
+        self._request_id: int = 0
+        self._cancel_event = threading.Event()
+        self._active_llm_count: int = 0
         self._tools = self._build_tools()
         self._init_client()
+
+    def _begin_request(self) -> Tuple[int, threading.Event]:
+        with self._req_lock:
+            self._request_id += 1
+            req_id = self._request_id
+            cancel_evt = threading.Event()
+            self._cancel_event = cancel_evt
+            self._active_llm_count += 1
+            return req_id, cancel_evt
+
+    def _finish_request(self, req_id: int) -> None:
+        with self._req_lock:
+            if self._active_llm_count > 0:
+                self._active_llm_count -= 1
+
+    def _is_request_stale(self, req_id: Optional[int], cancel_evt: Optional[threading.Event]) -> bool:
+        if cancel_evt is not None and cancel_evt.is_set():
+            return True
+        if req_id is None:
+            return False
+        with self._req_lock:
+            return req_id != self._request_id
+
+    def cancel_active_request(self, *, source: str = "chat", speak_reply: bool = False) -> Dict[str, Any]:
+        with self._req_lock:
+            self._request_id += 1
+            self._cancel_event.set()
+            was_active = self._active_llm_count > 0
+            new_req_id = self._request_id
+        if self.audio_engine is not None:
+            try:
+                self.audio_engine.cancel_active(silent=True)
+            except Exception:
+                try:
+                    self.audio_engine.stop(silent=True)
+                except Exception:
+                    pass
+        event_bus.emit_audio_level("tts", 0.0)
+        state_lbl = "Listening..." if source.startswith("voice") else "Standing by"
+        state_key = "listening" if source.startswith("voice") else "idle"
+        event_bus.set_state(state_key, state_lbl)
+        reply = "Cancelled, Boss." if was_active else "Okay, Boss — cancelled."
+        action_entry = {"name": "cancel_request", "status": "ok", "summary": f"Cancelled active request (req_id->{new_req_id})"}
+        event_bus.emit_tool("cancel_request", "ok", action_entry["summary"])
+        event_bus.log("INFO", "agent_router", f"Instant cancel triggered (was_active={was_active}, req_id={new_req_id}).")
+        msg = event_bus.emit_message(
+            "assistant",
+            reply,
+            spoken_text=reply,
+            tools=[action_entry],
+            suggestions=["Hey Nova", "Repeat that"],
+            model="cancel_router",
+            source=source,
+        )
+        return {
+            "ok": True,
+            "cancelled": True,
+            "was_active": was_active,
+            "exit": False,
+            "request_id": new_req_id,
+            "spoken_summary": reply,
+            "full_markdown": reply,
+            "reply": reply,
+            "model": "cancel_router",
+            "tools": [action_entry],
+            "actions": [action_entry],
+            "suggestions": ["Hey Nova", "Repeat that"],
+            "message": msg,
+        }
+
+    def _handle_repeat_last(self, *, source: str = "chat", speak_reply: bool = True) -> Dict[str, Any]:
+        with self._req_lock:
+            repeat_txt = (self.last_reply_text or "").strip()
+        if not repeat_txt and self.audio_engine is not None:
+            repeat_txt = (getattr(self.audio_engine, "last_spoken_text", "") or "").strip()
+        if not repeat_txt:
+            reply = "Nothing to repeat yet, Boss."
+            action_entry = {"name": "repeat_last", "status": "warn", "summary": "No previous reply stored"}
+            event_bus.emit_tool("repeat_last", "warn", action_entry["summary"])
+            msg = event_bus.emit_message(
+                "assistant",
+                reply,
+                spoken_text=reply,
+                tools=[action_entry],
+                suggestions=["Give me my flash briefing", "Check system stats"],
+                model="repeat_router",
+                source=source,
+            )
+            if speak_reply and self.speak_fn:
+                try:
+                    self.speak_fn(reply, save=False, interrupt=True)
+                except TypeError:
+                    self.speak_fn(reply, interrupt=True)
+            else:
+                event_bus.set_state("idle", "Standing by")
+            return {
+                "ok": False,
+                "exit": False,
+                "spoken_summary": reply,
+                "full_markdown": reply,
+                "reply": reply,
+                "model": "repeat_router",
+                "tools": [action_entry],
+                "actions": [action_entry],
+                "suggestions": ["Give me my flash briefing", "Check system stats"],
+                "message": msg,
+            }
+
+        action_entry = {"name": "repeat_last", "status": "ok", "summary": repeat_txt[:140]}
+        event_bus.emit_tool("repeat_last", "ok", action_entry["summary"])
+        msg = event_bus.emit_message(
+            "assistant",
+            repeat_txt,
+            spoken_text=repeat_txt,
+            tools=[action_entry],
+            suggestions=["Cancel", "Give me my flash briefing"],
+            model="repeat_router",
+            source=source,
+        )
+        if speak_reply:
+            if self.audio_engine is not None:
+                self.audio_engine.speak(repeat_txt, save=False, interrupt=True)
+            elif self.speak_fn:
+                try:
+                    self.speak_fn(repeat_txt, save=False, interrupt=True)
+                except TypeError:
+                    self.speak_fn(repeat_txt, interrupt=True)
+        else:
+            event_bus.set_state("idle", "Standing by")
+        return {
+            "ok": True,
+            "exit": False,
+            "repeated": True,
+            "spoken_summary": repeat_txt,
+            "full_markdown": repeat_txt,
+            "reply": repeat_txt,
+            "model": "repeat_router",
+            "tools": [action_entry],
+            "actions": [action_entry],
+            "suggestions": ["Cancel", "Give me my flash briefing"],
+            "message": msg,
+        }
 
     def _init_client(self) -> None:
         if not self.api_key:
@@ -524,8 +678,19 @@ class AgentRouter:
             return json.dumps(res)
 
         def pc_find_and_open_folder(query: str) -> str:
-            res = pc_controller.find_and_open_folder(query=query)
+            res = pc_controller.open_standard_folder(query)
             router._record_tool("pc_find_and_open_folder", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def pc_launch_game(game_name: str) -> str:
+            res = pc_controller.launch_game(game_name)
+            router._record_tool("pc_launch_game", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def pc_create_document(title: str, content: str = "", doc_type: str = "docx", location: str = "desktop", open_after: bool = True) -> str:
+            body = content.strip() or router.last_reply_markdown or router.last_reply_text
+            res = pc_controller.create_document(title, body, doc_type=doc_type, location=location, open_after=open_after)
+            router._record_tool("pc_create_document", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
         def capture_photo() -> str:
@@ -830,6 +995,8 @@ class AgentRouter:
             pc_close_app,
             pc_find_and_open_file,
             pc_find_and_open_folder,
+            pc_launch_game,
+            pc_create_document,
             capture_photo,
             record_webcam_video,
             record_screen,
@@ -919,7 +1086,13 @@ class AgentRouter:
         )
         return self.client.chats.create(model=model_name, config=cfg)
 
-    def _call_gemini_with_fallback(self, prompt: str) -> Tuple[str, str]:
+    def _call_gemini_with_fallback(
+        self,
+        prompt: str,
+        *,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
         if self.client is None:
             raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
 
@@ -927,6 +1100,8 @@ class AgentRouter:
         errors: List[str] = []
 
         for model_name in MODEL_CHAIN:
+            if self._is_request_stale(req_id, cancel_evt):
+                return "", "cancelled"
             cooldown_until = self._model_cooldowns.get(model_name, 0.0)
             if cooldown_until > now:
                 continue
@@ -937,6 +1112,8 @@ class AgentRouter:
 
                 send_prompt = prompt
                 resp = self._chat.send_message(send_prompt)
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
                 text = (resp.text or "").strip()
                 if not text:
                     raise RuntimeError(f"Model {model_name} returned empty text.")
@@ -1063,7 +1240,13 @@ class AgentRouter:
 
         return lines[:8]
 
-    def _call_gemini_grounded(self, prompt: str) -> Tuple[str, str]:
+    def _call_gemini_grounded(
+        self,
+        prompt: str,
+        *,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
         if self.client is None:
             raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
 
@@ -1083,6 +1266,8 @@ class AgentRouter:
 
         if time.time() >= self._grounding_cooldown_until:
             for model_name in MODEL_CHAIN:
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
                 if self._model_cooldowns.get(model_name, 0.0) > time.time():
                     continue
                 try:
@@ -1095,6 +1280,8 @@ class AgentRouter:
                             temperature=0.2,
                         ),
                     )
+                    if self._is_request_stale(req_id, cancel_evt):
+                        return "", "cancelled"
                     text = (resp.text or "").strip()
                     if text:
                         self._record_tool("google_search_grounding", "ok", f"Grounded via {model_name}")
@@ -1113,7 +1300,11 @@ class AgentRouter:
                         self._model_cooldowns[model_name] = time.time() + 60.0
                     continue
 
+        if self._is_request_stale(req_id, cancel_evt):
+            return "", "cancelled"
         web_lines = self._fetch_live_web_context(prompt)
+        if self._is_request_stale(req_id, cancel_evt):
+            return "", "cancelled"
         if web_lines:
             self._record_tool("live_web_search", "ok", f"{len(web_lines)} live snippet(s) fetched")
             context_block = "\n".join(f"- {ln}" for ln in web_lines)
@@ -1125,6 +1316,8 @@ class AgentRouter:
                 f"User question: {prompt}"
             )
             for model_name in MODEL_CHAIN:
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
                 if self._model_cooldowns.get(model_name, 0.0) > time.time():
                     continue
                 try:
@@ -1136,6 +1329,8 @@ class AgentRouter:
                             temperature=0.2,
                         ),
                     )
+                    if self._is_request_stale(req_id, cancel_evt):
+                        return "", "cancelled"
                     text = (resp.text or "").strip()
                     if text:
                         note = (
@@ -1150,7 +1345,9 @@ class AgentRouter:
                         self._model_cooldowns[model_name] = time.time() + 60.0
                     continue
 
-        return self._call_gemini_with_fallback(prompt)
+        if self._is_request_stale(req_id, cancel_evt):
+            return "", "cancelled"
+        return self._call_gemini_with_fallback(prompt, req_id=req_id, cancel_evt=cancel_evt)
 
     def _inject_freshness_note(self, raw_text: str, note: str) -> str:
         m = re.search(r"(?im)^SPOKEN:", raw_text)
@@ -1711,6 +1908,66 @@ class AgentRouter:
                     res = {"ok": True, "message": f"[dry_run] close {app_target}", "app": app_target} if dry_run else pc_controller.close_app(app_target)
 
         if res is None:
+            raw_doc = text.strip()
+            m_save_last = re.match(
+                r"^(?:please\s+)?(?:write|save|put|export)\s+(?:this|that|it|last\s+answer|last\s+reply)\s+(?:to|in|into)\s+(?:a\s+)?(?P<dtype>word\s+doc(?:ument)?|docx|doc|document|notepad(?:\s+file)?|text\s+file|txt\s+file)(?:\s+(?:named|called)\s+(?P<name>[^,]+?))?(?:\s+(?:on|in)\s+(?P<loc>desktop|project(?:\s+folder)?|nova))?\s*[.!?]*$",
+                raw_doc,
+                flags=re.IGNORECASE,
+            )
+            m_create_doc = re.match(
+                r"^(?:please\s+)?(?:create|make|new|open)\s+(?:a\s+)?(?P<dtype>word\s+doc(?:ument)?|docx|notepad(?:\s+file)?|text\s+file|txt\s+file)(?:\s+(?:named|called)\s+(?P<name>.+?))?(?:\s+(?:with|saying|containing|about)\s+(?P<body2>.+?))?(?:\s+(?:on|in)\s+(?P<loc>desktop|project(?:\s+folder)?|nova))?\s*[.!?]*$",
+                raw_doc,
+                flags=re.IGNORECASE,
+            )
+            if m_save_last:
+                dtype_raw = m_save_last.group("dtype").lower()
+                dtype = "txt" if any(k in dtype_raw for k in ("notepad", "text", "txt")) else "docx"
+                dname = (m_save_last.group("name") or "").strip(" .\"'")
+                dloc = "project" if (m_save_last.group("loc") or "").lower().startswith(("project", "nova")) else "desktop"
+                with self._req_lock:
+                    content_txt = (self.last_reply_markdown or self.last_reply_text or "").strip()
+                tool_name = "pc_create_document"
+                if dry_run:
+                    res = {"ok": True, "doc_type": dtype, "location": dloc, "message": f"[dry_run] save last reply to {dtype} on {dloc}"}
+                elif not content_txt:
+                    res = {"ok": False, "message": "There's no previous response to save yet, Boss."}
+                else:
+                    res = pc_controller.create_document(dname or "NOVA_Notes", content_txt, doc_type=dtype, location=dloc, open_after=True)
+            elif m_create_doc:
+                dtype_raw = m_create_doc.group("dtype").lower()
+                dtype = "txt" if any(k in dtype_raw for k in ("notepad", "text", "txt")) else "docx"
+                dname = (m_create_doc.group("name") or "").strip(" .\"'")
+                dbody = (m_create_doc.group("body2") or "").strip()
+                dloc = "project" if (m_create_doc.group("loc") or "").lower().startswith(("project", "nova")) else "desktop"
+                if not dbody and not dname:
+                    with self._req_lock:
+                        dbody = ""
+                tool_name = "pc_create_document"
+                if dry_run:
+                    res = {"ok": True, "doc_type": dtype, "location": dloc, "title": dname, "message": f"[dry_run] create {dtype} '{dname or 'untitled'}' on {dloc}"}
+                else:
+                    res = pc_controller.create_document(dname or "NOVA_Document", dbody, doc_type=dtype, location=dloc, open_after=True)
+
+        if res is None:
+            m_game = (
+                re.match(r"^(?:please\s+)?(?:launch|start|open)\s+(?:the\s+)?game\s+(?P<game>.+)$", low)
+                or re.match(r"^(?:please\s+)?play\s+(?P<game>.+?)\s+game$", low)
+                or re.match(r"^(?:please\s+)?(?:launch|start|open)\s+(?P<game>gta\s*5|gta\s*v|gtav|grand\s+theft\s+auto\s+v|rdr\s*2|red\s+dead\s+redemption\s+2|valorant|cs2|csgo|cyberpunk(?:\s+2077)?|minecraft|fortnite|rocket\s+league|elden\s+ring|apex\s+legends|fc\s*2[45]|fifa\s*2[345])$", low)
+                or re.match(r"^(?:please\s+)?play\s+(?P<game>gta\s*5|gta\s*v|gtav|grand\s+theft\s+auto\s+v|rdr\s*2|red\s+dead\s+redemption\s+2|valorant|cs2|csgo|cyberpunk(?:\s+2077)?|minecraft|fortnite|rocket\s+league|elden\s+ring|apex\s+legends|fc\s*2[45]|fifa\s*2[345])$", low)
+            )
+            if m_game:
+                g_name = m_game.group("game").strip()
+                tool_name = "pc_launch_game"
+                res = {"ok": True, "game": g_name, "message": f"[dry_run] launch game {g_name}"} if dry_run else pc_controller.launch_game(g_name)
+
+        if res is None:
+            m_std_folder = re.match(r"^(?:please\s+)?(?:open|show|go\s+to)\s+(?:the\s+|my\s+)?(?P<f>desktop|downloads|download|documents|pictures|photos|videos|music|onedrive|nova\s+folder|project\s+folder|uploads|exports|captures)$", low)
+            if m_std_folder:
+                f_name = m_std_folder.group("f").strip()
+                tool_name = "pc_find_and_open_folder"
+                res = {"ok": True, "folder": f_name, "message": f"[dry_run] open standard folder {f_name}"} if dry_run else pc_controller.open_standard_folder(f_name)
+
+        if res is None:
             m_folder = re.match(r"^(?:please\s+)?(?:open|find\s+and\s+open|find)\s+(?:the\s+)?(?P<q>.+?)\s+(?:folder|directory)$", low) or re.match(r"^(?:please\s+)?(?:open|find)\s+(?:the\s+)?(?:folder|directory)\s+(?:named\s+|called\s+)?(?P<q>.+)$", low)
             if m_folder:
                 fq = m_folder.group("q").strip()
@@ -1779,6 +2036,10 @@ class AgentRouter:
         status = "ok" if res.get("ok") else "warn"
         action_entry = {"name": tool_name, "status": status, "summary": reply[:160]}
         event_bus.emit_tool(tool_name, status, reply[:160])
+        if not dry_run:
+            with self._req_lock:
+                self.last_reply_text = reply
+                self.last_reply_markdown = reply_full
         self._history_turns.append((text, reply))
         msg = event_bus.emit_message(
             "assistant",
@@ -1883,6 +2144,9 @@ class AgentRouter:
             "summary": f"{plat_name}: {res.get('title') or parsed.title or 'browse'} ({res.get('launch_method', res.get('reason', ''))}{fb_tag})",
         }
         event_bus.emit_tool(action_entry["name"], action_entry["status"], action_entry["summary"])
+        if not dry_run:
+            with self._req_lock:
+                self.last_reply_text = spoken_summary
         self._history_turns.append((text, f"{spoken_summary} ({res.get('url', '')})"))
         msg = event_bus.emit_message(
             "assistant",
@@ -2170,6 +2434,14 @@ class AgentRouter:
                 "actions": [],
             }
 
+        if match_cancel_phrase(text):
+            event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
+            return self.cancel_active_request(source=source, speak_reply=False)
+
+        if match_repeat_phrase(text):
+            event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
+            return self._handle_repeat_last(source=source, speak_reply=speak_reply)
+
         if match_sleep_phrase(text):
             event_bus.emit_audio_level("mic", 0.0)
             event_bus.set_state("idle", "Standing by")
@@ -2344,12 +2616,32 @@ class AgentRouter:
                         self._last_attachment_ids = [int(latest["id"])]
                         self._emit_active_uploads()
 
-                if turn_attachments and not self._needs_live_grounding(text):
-                    raw_reply, used_model = self._call_gemini_multimodal(text, turn_attachments)
-                elif self._needs_live_grounding(text):
-                    raw_reply, used_model = self._call_gemini_grounded(text)
-                else:
-                    raw_reply, used_model = self._call_gemini_with_fallback(text)
+                my_req_id, my_cancel_evt = self._begin_request()
+                try:
+                    if turn_attachments and not self._needs_live_grounding(text):
+                        raw_reply, used_model = self._call_gemini_multimodal(text, turn_attachments)
+                    elif self._needs_live_grounding(text):
+                        raw_reply, used_model = self._call_gemini_grounded(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
+                    else:
+                        raw_reply, used_model = self._call_gemini_with_fallback(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
+                finally:
+                    self._finish_request(my_req_id)
+
+                if used_model == "cancelled" or self._is_request_stale(my_req_id, my_cancel_evt):
+                    event_bus.log("INFO", "agent_router", f"Discarded cancelled/stale response (req_id={my_req_id}).")
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "exit": False,
+                        "spoken_summary": "",
+                        "full_markdown": "",
+                        "reply": "",
+                        "model": "cancelled",
+                        "tools": [],
+                        "actions": [],
+                        "suggestions": [],
+                    }
+
                 clean_reply, spoken_override, suggestions = extract_structured_tail(raw_reply)
                 allow_native = bool(LANGUAGE_PROFILES.get(self.active_language, {}).get("native_script"))
                 if not allow_native:
@@ -2372,6 +2664,9 @@ class AgentRouter:
                             saved=False,
                         )
 
+                with self._req_lock:
+                    self.last_reply_text = spoken
+                    self.last_reply_markdown = clean_reply
                 self._history_turns.append((text, clean_reply))
                 msg = event_bus.emit_message(
                     "assistant",
@@ -2402,6 +2697,20 @@ class AgentRouter:
                     "message": msg,
                 }
             except Exception as exc:
+                if self._is_request_stale(locals().get("my_req_id"), locals().get("my_cancel_evt")):
+                    event_bus.log("INFO", "agent_router", "Suppressed error from cancelled request.")
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "exit": False,
+                        "spoken_summary": "",
+                        "full_markdown": "",
+                        "reply": "",
+                        "model": "cancelled",
+                        "tools": [],
+                        "actions": [],
+                        "suggestions": [],
+                    }
                 err_msg = f"Brain error: {type(exc).__name__}: {exc}"
                 event_bus.log("ERROR", "agent_router", err_msg)
                 event_bus.set_state("error", "AI Brain Error")

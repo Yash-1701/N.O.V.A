@@ -756,6 +756,17 @@ class AudioEngine:
     def stop(self, silent: bool = False) -> None:
         self.stop_speaking(silent=silent)
 
+    def cancel_active(self, silent: bool = True) -> None:
+        self.stop_speaking(silent=silent)
+        event_bus.emit_audio_level("tts", 0.0)
+
+    def repeat_last(self, *, interrupt: bool = True) -> bool:
+        last_txt = (self.last_spoken_text or "").strip()
+        if not last_txt:
+            return False
+        self.speak(last_txt, save=False, interrupt=interrupt)
+        return True
+
     def speak(
         self,
         text: str,

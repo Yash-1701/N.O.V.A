@@ -123,3 +123,30 @@ pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
 [20:01:11] [INFO] [wake_listener] Wake listener stopped cleanly.
 [20:01:11] [INFO] [audio_engine] Audio engine shut down cleanly.
 [2026-12-24 13:24:15] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\python.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-25 13:26:55] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[13:26:57] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[13:26:57] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[13:26:59] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good afternoon, Boss. How is your day going?
+[13:27:31] [INFO] [wake_listener] One-shot wake command captured: 'play Barbad'
+[13:27:31] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+[13:28:04] [INFO] [media_router] Playing Baar Baar Dekho Song inside Nova. (reason=inferred_music, kind=track)
+[13:28:09] [INFO] [music_engine] Playing 'Har Baar - Murtaza Qizilbash' inside N.O.V.A. (5 track(s) queued). [source=inbuilt_audio, play_id=1]
+[13:28:09] [INFO] [music_engine] Now playing: 'Har Baar - Murtaza Qizilbash' (4 left in queue).
+[13:28:25] [INFO] [media_router] Playing Barbad Song inside Nova. (reason=inferred_music, kind=track)
+[13:28:31] [INFO] [music_engine] Playing 'Mast hua barbad hua' inside N.O.V.A. (5 track(s) queued). [source=inbuilt_audio, play_id=2]
+[13:28:31] [INFO] [music_engine] Now playing: 'Mast hua barbad hua' (4 left in queue).
+[13:28:54] [INFO] [media_router] Playing Barbad Song From Saiyaara inside Nova. (reason=inferred_music, kind=track)
+[13:29:02] [INFO] [music_engine] Playing 'BEST OF 2016⁄2017-DANCE MASHUP -(Mixed By Djs From Mars)' inside N.O.V.A. [source=inbuilt_audio, play_id=3]
+[13:29:02] [INFO] [music_engine] Now playing: 'BEST OF 2016⁄2017-DANCE MASHUP -(Mixed By Djs From Mars)' (0 left in queue).
+[13:29:21] [INFO] [music_engine] Music playback stopped.
+[13:29:37] [INFO] [wake_listener] Exit wake phrase detected: 'goodbye Nova'
+[13:29:43] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[13:29:43] [INFO] [music_engine] Music engine shut down cleanly.
+[13:29:43] [INFO] [wake_listener] Wake listener stopped cleanly.
+[13:29:43] [INFO] [audio_engine] Audio engine shut down cleanly.

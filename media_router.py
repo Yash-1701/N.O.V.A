@@ -175,6 +175,8 @@ _BARE_CATEGORY_WORDS = {
 _MUSIC_HINTS = (
     "song", "songs", "music", "track", "album", "playlist", "gaana", "gaane", "gane", "geet",
     "audio", "lo-fi", "lofi", "remix", "instrumental", "bhajan", "rap", "beats",
+    "slowed", "reverb", "acoustic", "spanish", "ost", "soundtrack", "unplugged",
+    "cover", "mashup", "reprise", "dj", "karaoke",
 )
 _VIDEO_HINTS = (
     "clip", "tutorial", "gameplay", "montage", "trailer", "teaser", "vlog",
@@ -291,6 +293,9 @@ def _infer_media_kind(title: str, raw: str, media_type: Optional[str]) -> Tuple[
         artist_clean = m_artist_songs.group("artist").strip(" ,.-")
         if artist_clean:
             return "artist_playlist", artist_clean
+    if re.match(r"^(?P<song>.+?)\s+(?:from|of)\s+(?P<movie>.+?)$", title.strip(), flags=re.IGNORECASE):
+        if media_type not in ("video", "movie", "series", "show"):
+            return "movie_song", title
     if _TRACK_RE.search(low_raw) or low_title in _KNOWN_SONGS:
         return "track", title
     if low_title in _KNOWN_ARTISTS:
@@ -497,7 +502,7 @@ def _build_request(
 
     m_type = infer_media_type(hint_text or cleaned_title)
     m_kind, refined_title = _infer_media_kind(display_title, raw, m_type)
-    if m_kind in ("artist_playlist", "playlist", "track") and not m_type:
+    if m_kind in ("artist_playlist", "playlist", "track", "movie_song") and not m_type:
         m_type = "music"
     return MediaRequest(
         raw=raw,
@@ -688,7 +693,7 @@ def should_auto_dispatch_media(parsed: Optional[MediaRequest]) -> bool:
         return True
     if is_pronoun_reference(parsed.raw):
         return False
-    if parsed.media_kind in ("video", "artist_playlist", "playlist", "track", "movie", "series") and bool(parsed.title):
+    if parsed.media_kind in ("video", "artist_playlist", "playlist", "track", "movie_song", "movie", "series") and bool(parsed.title):
         return True
     if parsed.media_type in ("video", "music", "movie", "show", "series") and bool(parsed.title):
         return True
@@ -735,7 +740,7 @@ def open_media(
     canon_platform, reason = resolve_platform_for_request(
         clean_title,
         platform=platform,
-        media_type=media_type or ("music" if eff_kind in ("playlist", "artist_playlist", "track") else None),
+        media_type=media_type or ("music" if eff_kind in ("playlist", "artist_playlist", "track", "movie_song") else None),
         lookup_fn=lookup_fn,
     )
     direct_url = ""
@@ -746,7 +751,7 @@ def open_media(
         and (not dry_run or media_type in ("movie", "series", "show") or eff_kind in ("movie", "series"))
         and canon_platform in OTT_PLATFORMS
         and media_type not in ("music", "video")
-        and eff_kind not in ("music", "track", "playlist", "artist_playlist", "video")
+        and eff_kind not in ("music", "track", "playlist", "artist_playlist", "movie_song", "video")
     )
     if should_resolve_direct and not dry_run:
         dl = resolve_direct_ott_link(clean_title, platform=canon_platform if platform else None)
@@ -914,8 +919,13 @@ def open_media(
 
     if canon_platform == "spotify":
         if clean_title and not platform:
-            kind_arg = "artist" if eff_kind in ("artist_playlist", "playlist") else "track"
-            me_res = music_engine.play(clean_title, kind=kind_arg)
+            m_ms = re.match(r"^(?P<song>.+?)\s+(?:from|of)\s+(?P<movie>.+?)$", clean_title, flags=re.IGNORECASE)
+            if eff_kind == "movie_song" and m_ms:
+                me_res = music_engine.play_movie_song(m_ms.group("song").strip(), m_ms.group("movie").strip(), queue_related=True)
+            elif eff_kind in ("artist_playlist", "playlist"):
+                me_res = music_engine.play_artist(clean_title)
+            else:
+                me_res = music_engine.play_track(clean_title, queue_related=True)
             result["ok"] = bool(me_res.get("ok"))
             result["platform"] = "nova_music"
             result["platform_name"] = "N.O.V.A. Music"
@@ -924,6 +934,9 @@ def open_media(
             result["queue_length"] = me_res.get("queue_length", 0)
             result["queue"] = me_res.get("queue", [])
             result["track"] = me_res.get("track")
+            result["matched_query"] = me_res.get("matched_query", "")
+            result["corrected_from"] = me_res.get("corrected_from", "")
+            result["corrected_to"] = me_res.get("corrected_to", "")
             result["message"] = me_res.get("message") or announcement
             result["announcement"] = result["message"]
             result["fallback_used"] = False

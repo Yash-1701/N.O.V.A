@@ -1400,4 +1400,275 @@ class PCController:
         send2trash(str(target_path))
         return {"ok": True, "message": f"Moved '{target_path.name}' to the Recycle Bin."}
 
+    def open_standard_folder(self, folder_name: str) -> Dict[str, Any]:
+        key = re.sub(r"\s+", " ", (folder_name or "").lower()).strip()
+        user_prof = Path(os.environ.get("USERPROFILE", ""))
+        mapping: Dict[str, Path] = {
+            "desktop": user_prof / "Desktop",
+            "downloads": user_prof / "Downloads",
+            "download": user_prof / "Downloads",
+            "documents": user_prof / "Documents",
+            "docs": user_prof / "Documents",
+            "pictures": user_prof / "Pictures",
+            "photos": user_prof / "Pictures",
+            "videos": user_prof / "Videos",
+            "music": user_prof / "Music",
+            "onedrive": user_prof / "OneDrive",
+            "nova": BASE_DIR,
+            "nova folder": BASE_DIR,
+            "project": BASE_DIR,
+            "project folder": BASE_DIR,
+            "uploads": BASE_DIR / "uploads",
+            "exports": BASE_DIR / "exports",
+            "captures": CAPTURES_DIR,
+        }
+        target = mapping.get(key)
+        if target is None:
+            return self.find_and_open_folder(folder_name)
+        if not target.exists():
+            return {"ok": False, "path": str(target), "message": f"Folder '{target}' does not exist, Boss."}
+        if sys.platform == "win32":
+            try:
+                os.startfile(str(target))
+            except Exception as exc:
+                return {"ok": False, "path": str(target), "error": str(exc), "message": f"Failed opening '{target}': {exc}"}
+        return {"ok": True, "path": str(target), "message": f"Opened folder '{target.name}' ({target})."}
+
+    def _find_steam_game_appid(self, search_terms: List[str]) -> Optional[Tuple[str, str]]:
+        steam_roots: List[Path] = []
+        for candidate in (
+            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Steam",
+            Path(os.environ.get("PROGRAMFILES", "")) / "Steam",
+            Path("D:/Steam"),
+            Path("D:/SteamLibrary"),
+            Path("E:/Steam"),
+            Path("E:/SteamLibrary"),
+        ):
+            if candidate.exists():
+                steam_roots.append(candidate)
+        for sr in list(steam_roots):
+            vdf = sr / "steamapps" / "libraryfolders.vdf"
+            if vdf.is_file():
+                try:
+                    raw = vdf.read_text(encoding="utf-8", errors="ignore")
+                    for m in re.finditer(r'"path"\s+"([^"]+)"', raw):
+                        lib = Path(m.group(1).replace("\\\\", "\\"))
+                        if lib.exists() and lib not in steam_roots:
+                            steam_roots.append(lib)
+                except Exception:
+                    pass
+        for sr in steam_roots:
+            apps_dir = sr / "steamapps"
+            if not apps_dir.is_dir():
+                continue
+            for acf in apps_dir.glob("appmanifest_*.acf"):
+                try:
+                    txt = acf.read_text(encoding="utf-8", errors="ignore")
+                    m_id = re.search(r'"appid"\s+"(\d+)"', txt)
+                    m_nm = re.search(r'"name"\s+"([^"]+)"', txt)
+                    if not m_id or not m_nm:
+                        continue
+                    g_name = m_nm.group(1).strip()
+                    g_low = g_name.lower()
+                    if any(t in g_low for t in search_terms):
+                        return m_id.group(1), g_name
+                except Exception:
+                    continue
+        return None
+
+    def _find_epic_game_app(self, search_terms: List[str]) -> Optional[Tuple[str, str]]:
+        manifest_dir = Path(os.environ.get("PROGRAMDATA", "")) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+        if not manifest_dir.is_dir():
+            return None
+        for item_f in manifest_dir.glob("*.item"):
+            try:
+                data = json.loads(item_f.read_text(encoding="utf-8", errors="ignore"))
+                disp = str(data.get("DisplayName") or "").strip()
+                app_name = str(data.get("AppName") or "").strip()
+                if not disp or not app_name:
+                    continue
+                if any(t in disp.lower() for t in search_terms):
+                    return app_name, disp
+            except Exception:
+                continue
+        return None
+
+    def launch_game(self, game_name: str) -> Dict[str, Any]:
+        raw = re.sub(r"\s+", " ", (game_name or "").strip(" .!?"))
+        if not raw:
+            return {"ok": False, "error": "Game name cannot be empty.", "message": "Please tell me which game to launch, Boss."}
+        low = raw.lower()
+        alias_map: Dict[str, Tuple[str, ...]] = {
+            "gta 5": ("grand theft auto v", "gta v", "gta 5", "gtav", "playgtav"),
+            "gta v": ("grand theft auto v", "gta v", "gta 5", "gtav", "playgtav"),
+            "gtav": ("grand theft auto v", "gta v", "gta 5", "gtav", "playgtav"),
+            "rdr2": ("red dead redemption 2", "rdr2"),
+            "rdr 2": ("red dead redemption 2", "rdr2"),
+            "val": ("valorant",),
+            "valorant": ("valorant",),
+            "cs2": ("counter-strike 2", "counter strike 2", "cs2"),
+            "csgo": ("counter-strike 2", "counter-strike", "csgo"),
+            "fc 24": ("fc 24", "ea sports fc 24", "fifa 24"),
+            "fc 25": ("fc 25", "ea sports fc 25", "fifa 25"),
+            "fifa": ("ea sports fc", "fifa"),
+            "minecraft": ("minecraft",),
+            "cyberpunk": ("cyberpunk 2077", "cyberpunk"),
+            "rocket league": ("rocket league",),
+            "fortnite": ("fortnite",),
+            "apex": ("apex legends",),
+            "elden ring": ("elden ring",),
+            "witcher 3": ("the witcher 3", "witcher 3"),
+        }
+        terms = list(alias_map.get(low, (low,)))
+        if low not in terms:
+            terms.append(low)
+
+        steam_hit = self._find_steam_game_appid(terms)
+        if steam_hit:
+            appid, disp = steam_hit
+            uri = f"steam://rungameid/{appid}"
+            if sys.platform == "win32":
+                try:
+                    os.startfile(uri)
+                    event_bus.log("INFO", "pc_controller", f"Launched Steam game '{disp}' ({uri}).")
+                    return {"ok": True, "game": disp, "method": "steam", "target": uri, "message": f"Launching {disp} via Steam, Boss."}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "message": f"Found {disp} on Steam, but failed launching it: {exc}"}
+            return {"ok": True, "game": disp, "method": "steam", "target": uri, "message": f"Launching {disp} via Steam, Boss."}
+
+        epic_hit = self._find_epic_game_app(terms)
+        if epic_hit:
+            epic_id, disp = epic_hit
+            uri = f"com.epicgames.launcher://apps/{epic_id}?action=launch&silent=true"
+            if sys.platform == "win32":
+                try:
+                    os.startfile(uri)
+                    event_bus.log("INFO", "pc_controller", f"Launched Epic game '{disp}' ({uri}).")
+                    return {"ok": True, "game": disp, "method": "epic", "target": uri, "message": f"Launching {disp} via Epic Games, Boss."}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc), "message": f"Found {disp} on Epic Games, but failed launching it: {exc}"}
+            return {"ok": True, "game": disp, "method": "epic", "target": uri, "message": f"Launching {disp} via Epic Games, Boss."}
+
+        shortcut_roots = [
+            Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+            Path(os.environ.get("PUBLIC", "")) / "Desktop",
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        for root in shortcut_roots:
+            if not root.exists():
+                continue
+            try:
+                for pat in ("*.lnk", "*.url"):
+                    for sc in root.rglob(pat):
+                        sc_low = sc.stem.lower()
+                        if any(t in sc_low for t in terms):
+                            if sys.platform == "win32":
+                                os.startfile(str(sc))
+                            event_bus.log("INFO", "pc_controller", f"Launched game shortcut '{sc}'.")
+                            return {"ok": True, "game": sc.stem, "method": "shortcut", "path": str(sc), "message": f"Launching {sc.stem}, Boss."}
+            except Exception:
+                continue
+
+        game_roots: List[Path] = [
+            Path(os.environ.get("PROGRAMFILES", "")) / "Rockstar Games",
+            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Rockstar Games",
+            Path(os.environ.get("PROGRAMFILES", "")) / "Riot Games",
+            Path("C:/Riot Games"),
+            Path("C:/Games"),
+            Path("D:/Games"),
+            Path("E:/Games"),
+        ]
+        for root in game_roots:
+            if not root.exists():
+                continue
+            try:
+                for child in root.iterdir():
+                    if not child.is_dir():
+                        continue
+                    if any(t in child.name.lower() for t in terms):
+                        for exe in child.glob("*.exe"):
+                            ex_low = exe.stem.lower()
+                            if "unins" in ex_low or "crash" in ex_low or "redist" in ex_low:
+                                continue
+                            if any(t.replace(" ", "") in ex_low.replace(" ", "") for t in terms) or "launcher" in ex_low:
+                                if sys.platform == "win32":
+                                    os.startfile(str(exe))
+                                event_bus.log("INFO", "pc_controller", f"Launched game executable '{exe}'.")
+                                return {"ok": True, "game": child.name, "method": "executable", "path": str(exe), "message": f"Launching {child.name}, Boss."}
+            except Exception:
+                continue
+
+        msg = f"Boss, I couldn't find '{raw}' installed via Steam, Epic Games, Rockstar/Riot folders, or shortcuts."
+        event_bus.log("WARNING", "pc_controller", msg)
+        return {"ok": False, "error": "game_not_found", "message": msg}
+
+    def create_document(
+        self,
+        title: str,
+        content: str = "",
+        *,
+        doc_type: str = "docx",
+        location: str = "desktop",
+        open_after: bool = True,
+    ) -> Dict[str, Any]:
+        dt = (doc_type or "docx").lower().strip().lstrip(".")
+        if dt in ("word", "doc", "docx"):
+            ext = ".docx"
+        elif dt in ("notepad", "txt", "text", "note"):
+            ext = ".txt"
+        else:
+            ext = ".docx" if "word" in dt else ".txt"
+
+        loc = (location or "desktop").lower().strip()
+        if loc in ("project", "nova", "exports", "workspace"):
+            out_dir = BASE_DIR / "exports"
+        else:
+            desk = Path(os.environ.get("USERPROFILE", "")) / "Desktop"
+            out_dir = desk if desk.exists() else (BASE_DIR / "exports")
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        clean_title = re.sub(r'[<>:"/\\|?*]+', "_", (title or "").strip()).strip(" ._-")
+        if not clean_title:
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            clean_title = f"NOVA_Document_{ts}"
+        if clean_title.lower().endswith((".docx", ".doc", ".txt")):
+            clean_title = Path(clean_title).stem
+        target = out_dir / f"{clean_title[:70]}{ext}"
+        body = content or ""
+
+        try:
+            if ext == ".docx":
+                try:
+                    import docx as _docx
+                except ImportError as exc:
+                    return {"ok": False, "error": "python-docx is not installed.", "message": "python-docx is required to create Word documents, Boss."}
+                doc = _docx.Document()
+                if title and title.strip() and not body.startswith(title.strip()):
+                    doc.add_heading(title.strip(), level=1)
+                for line in body.splitlines():
+                    doc.add_paragraph(line)
+                if not body.strip() and not title.strip():
+                    doc.add_paragraph("")
+                doc.save(str(target))
+            else:
+                target.write_text(body, encoding="utf-8")
+
+            if open_after and sys.platform == "win32":
+                try:
+                    if ext == ".txt":
+                        subprocess.Popen(["notepad.exe", str(target)])
+                    else:
+                        os.startfile(str(target))
+                except Exception as open_exc:
+                    event_bus.log("WARNING", "pc_controller", f"Created '{target}' but failed to auto-open: {open_exc}")
+
+            label = "Word document" if ext == ".docx" else "Notepad file"
+            msg = f"Created {label} '{target.name}' at {target}."
+            event_bus.log("INFO", "pc_controller", msg)
+            return {"ok": True, "path": str(target), "filename": target.name, "doc_type": ext.lstrip("."), "message": msg}
+        except Exception as exc:
+            event_bus.log("ERROR", "pc_controller", f"create_document failed for '{target}'", exc)
+            return {"ok": False, "error": str(exc), "message": f"Failed creating document '{target.name}': {exc}"}
+
 pc_controller = PCController()
