@@ -1008,6 +1008,42 @@ class PCController:
             "message": f"Could not fully close {label} ({', '.join(rem_names)} still running: {err_detail}).",
         }
 
+    def restart_app(self, app_name: str, wait_s: float = 0.8) -> Dict[str, Any]:
+        key = (app_name or "").strip()
+        if not key:
+            return {"ok": False, "error": "App name cannot be empty.", "message": "Please tell me which app to restart, Boss."}
+        meta = self._resolve_app_meta(key)
+        label = meta["label"]
+        close_res = self.close_app(key)
+        killed_ok = bool(close_res.get("ok")) or bool(close_res.get("not_running"))
+        if not killed_ok:
+            event_bus.log("WARNING", "pc_controller", f"restart_app({label}) close step failed: {close_res.get('message')}")
+            return {
+                "ok": False,
+                "app": label,
+                "stage": "close",
+                "close_result": close_res,
+                "error": close_res.get("error") or close_res.get("message", ""),
+                "message": f"Couldn't close {label} before restarting: {close_res.get('message')}",
+            }
+        time.sleep(max(0.3, float(wait_s)))
+        open_res = self.open_app(key)
+        ok = bool(open_res.get("ok"))
+        if ok:
+            msg = f"Restarted {label} cleanly, Boss." if not close_res.get("not_running") else f"{label} wasn't running — launched it fresh for you, Boss."
+            event_bus.log("INFO", "pc_controller", f"restart_app({label}): {msg}")
+        else:
+            msg = f"Closed {label}, but relaunching failed: {open_res.get('message') or open_res.get('error')}"
+            event_bus.log("ERROR", "pc_controller", f"restart_app({label}) open step failed: {msg}")
+        return {
+            "ok": ok,
+            "app": label,
+            "stage": "done" if ok else "open",
+            "close_result": close_res,
+            "open_result": open_res,
+            "message": msg,
+        }
+
     def _score_match(self, query_lower: str, name_stem: str) -> int:
         stem = name_stem.lower()
         if stem == query_lower:

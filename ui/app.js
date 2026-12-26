@@ -529,9 +529,12 @@
         const hText = hMatch[2];
         const hLow = hText.toLowerCase();
         heading.className = 'msg-heading';
-        if (hLow.includes('issues found')) heading.classList.add('msg-heading-issues');
-        else if (hLow.includes('corrected output')) heading.classList.add('msg-heading-corrected');
-        else if (hLow.includes('applied file')) heading.classList.add('msg-heading-applied');
+        if (hLow.includes('issues found') || hLow.includes('possible problems')) heading.classList.add('msg-heading-issues');
+        else if (hLow.includes('corrected output') || hLow.includes('recommended fixes') || hLow.includes('actions taken')) heading.classList.add('msg-heading-corrected');
+        else if (hLow.includes('applied file') || hLow.includes('backup path')) heading.classList.add('msg-heading-applied');
+        else if (hLow.includes('verification result')) heading.classList.add('msg-heading-verify-pass');
+        else if (hLow.includes('root cause')) heading.classList.add('msg-heading-cause');
+        else if (hLow.includes('consequences') || hLow.includes('risk check')) heading.classList.add('msg-heading-risk');
         appendInlineFormatted(heading, hText);
         container.appendChild(heading);
         i += 1;
@@ -1142,6 +1145,11 @@
     const endDrag = () => { dragging = false; };
     els.orbStage.addEventListener('pointerup', endDrag);
     els.orbStage.addEventListener('pointercancel', endDrag);
+    els.orbStage.addEventListener('dblclick', (ev) => {
+      if (!state.miniMode) return;
+      if (ev.target.closest('.mini-btn')) return;
+      requestMiniMode(false);
+    });
   }
 
   els.btnBriefing.addEventListener('click', () => sendChat('Give me my tactical flash briefing.'));

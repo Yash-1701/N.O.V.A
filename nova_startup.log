@@ -151,3 +151,78 @@ pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
 [13:29:43] [INFO] [wake_listener] Wake listener stopped cleanly.
 [13:29:43] [INFO] [audio_engine] Audio engine shut down cleanly.
 [2026-12-25 13:40:14] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\python.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-26 23:32:38] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[23:32:40] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[23:32:40] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[23:32:42] [INFO] [nova_server] Startup greeting dispatched (speak=True): Hey Boss, burning the midnight oil? How is your day going?
+[23:33:49] [INFO] [wake_listener] One-shot wake command captured: 'what is the time'
+[23:33:49] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+[23:34:09] [INFO] [wake_listener] Sleep phrase detected: 'stop listening'
+[23:34:09] [INFO] [wake_listener] Returning to strict wake-word sleep mode (stop_listening).
+[23:34:44] [INFO] [wake_listener] One-shot wake command captured: 'main Shani Dev nova play some music'
+[23:34:44] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+[23:35:16] [WARNING] [agent_router] Model gemini-3.5-flash-lite failed; trying next fallback: ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+[23:35:33] [INFO] [audio_engine] Speech stopped by user.
+[23:35:37] [INFO] [audio_engine] Speech stopped by user.
+[23:35:48] [INFO] [media_router] Playing Some Music No One inside Nova. (reason=inferred_music, kind=track)
+[23:35:56] [INFO] [music_engine] Playing 'music touched me when no one else is there' inside Nova (6 track(s) queued). [source=inbuilt_audio, play_id=1, matched=Some Music No One]
+[23:35:56] [INFO] [music_engine] Now playing: 'music touched me when no one else is there' (5 left in queue).
+[23:36:10] [INFO] [music_engine] Music playback stopped.
+[23:37:05] [INFO] [wake_listener] Sleep phrase detected: 'stop listening novel'
+[23:37:05] [INFO] [wake_listener] Returning to strict wake-word sleep mode (stop_listening).
+[23:37:38] [INFO] [wake_listener] One-shot wake command captured: 'Python Mein calculator code likh kar do'
+[23:37:38] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message. Similarly, direct use of AFC in Models.generate_content_stream is not recommended. Instead, we recommend to use AFC in Chat.send_message_stream.
+[23:37:51] [INFO] [wake_listener] Sleep phrase detected: 'stop listening'
+[23:37:51] [INFO] [wake_listener] Returning to strict wake-word sleep mode (stop_listening).
+[23:38:52] [INFO] [wake_listener] One-shot wake command captured: 'nova empty recycle bin'
+[23:38:52] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+[23:39:23] [ERROR] [nova_server] Upload failed for 'Secret Wars.pdf': ValueError: File exceeds 50 MB upload limit.: ValueError: File exceeds 50 MB upload limit.
+    -> ValueError: File exceeds 50 MB upload limit.
+[23:39:39] [INFO] [nova_server] Uploaded file 'Daily Timetable.pdf' (107357 bytes, application/pdf, id=1).
+[23:41:07] [INFO] [media_router] Opening My Screen Live and Tell Me If Any Error Is There Or Not on YouTube. (reason=inferred_video, kind=video)
+[23:41:21] [INFO] [screen_doc_helper] ScreenWatcher started (interval=1.5s, live_alerts=False).
+[23:41:21] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 478544 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:41:24] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 497353 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:41:26] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 393310 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:28] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 405631 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:30] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 399453 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:32] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 431921 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:34] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 453170 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:36] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 489867 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:38] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 471459 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:40] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 475826 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:42] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 457831 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:44] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 465858 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:46] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 539599 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:48] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 630587 bytes, title='NOVA - Antigravity IDE - nova_core.pyw').
+[23:41:51] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 497712 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:41:53] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 524394 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:41:55] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 524904 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:41:57] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 526119 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:41:59] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 527780 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:01] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 541601 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:03] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 537130 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:05] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x810, 505463 bytes, title='Snipping Tool Overlay').
+[23:42:07] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 523166 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:09] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 528858 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:12] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 586624 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:14] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 568483 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:16] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 569085 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:18] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 543506 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:20] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 544077 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:22] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 543060 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:24] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 544038 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:26] [INFO] [screen_doc_helper] Captured screen (active_window, 1440x771, 561508 bytes, title='N.O.V.A: My AI Assistant - Google Gemini - Brave').
+[23:42:27] [INFO] [screen_doc_helper] ScreenWatcher stopped (frames=12, findings=0).
+[23:43:24] [INFO] [wake_listener] Exit wake phrase detected: 'goodbye Nova'
+[23:43:30] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[23:43:30] [INFO] [music_engine] Music engine shut down cleanly.
+[23:43:30] [INFO] [wake_listener] Wake listener stopped cleanly.
+[23:43:31] [INFO] [audio_engine] Audio engine shut down cleanly.

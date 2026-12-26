@@ -429,6 +429,9 @@ body[data-state="error"] .orb-ring-inner { animation: pulse-ring 0.9s ease-in-ou
 .msg-heading-issues { color: #fbbf24; border-left: 3px solid #f59e0b; padding-left: 8px; }
 .msg-heading-corrected { color: #34d399; border-left: 3px solid #10b981; padding-left: 8px; }
 .msg-heading-applied { color: #67e8f9; border-left: 3px solid var(--accent); padding-left: 8px; }
+.msg-heading-verify-pass { color: #34d399; border-left: 3px solid #10b981; padding-left: 8px; }
+.msg-heading-cause { color: #fb7185; border-left: 3px solid #f43f5e; padding-left: 8px; }
+.msg-heading-risk { color: #fbbf24; border-left: 3px solid #f59e0b; padding-left: 8px; background: rgba(245, 158, 11, 0.08); padding-top: 2px; padding-bottom: 2px; border-radius: 4px; }
 .msg-body a.hud-link { color: #67e8f9; text-decoration: underline; text-underline-offset: 2px; }
 .msg-body a.hud-link:hover { color: #a5f3fc; }
 .msg-body ul { margin: 4px 0 8px 18px; padding: 0; }
@@ -941,13 +944,13 @@ body.mini-mode .orb-panel {
   height: 100%;
   max-height: none;
   padding: 0;
-  border-radius: 18px;
-  border: 1px solid var(--border-strong);
+  border-radius: 22px;
+  border: 1.5px solid var(--border-strong);
   overflow: hidden;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(circle at center, rgba(11, 22, 42, 0.96), #05080f 90%);
-  box-shadow: inset 0 0 22px color-mix(in srgb, var(--state-color) 28%, transparent);
+  background: radial-gradient(circle at center, rgba(11, 22, 42, 0.98), #05080f 90%);
+  box-shadow: inset 0 0 22px color-mix(in srgb, var(--state-color) 32%, transparent);
 }
 
 body.mini-mode .orb-stage {

@@ -54,6 +54,7 @@ os.chdir(BASE_DIR)
 load_dotenv(BASE_DIR / ".env")
 
 from agent_router import AgentRouter, save_code_to_workspace, search_memories_db
+from auto_fixer import auto_fixer
 from audio_engine import AudioEngine
 from capture_controller import capture_controller
 from flash_briefing import get_live_weather, load_schedule
@@ -204,8 +205,11 @@ class NovaRuntime:
         self._greeting_sent = False
         self._win_lock = threading.Lock()
         self._mini_mode: bool = False
+        self._native_hwnd: int = 0
         self._saved_geom: Tuple[int, int, int, int] = (100, 80, 1280, 820)
         self._saved_style: Optional[int] = None
+        self._saved_border_style: Any = None
+        self._saved_min_size: Any = None
 
         self._default_wake: bool = True
 
@@ -220,17 +224,137 @@ class NovaRuntime:
     def _get_win_hwnd(self) -> int:
         if sys.platform != "win32":
             return 0
+        if self._native_hwnd:
+            return self._native_hwnd
+        win = self._webview_window
+        if win is not None:
+            try:
+                native = getattr(win, "native", None)
+                if native is not None and hasattr(native, "Handle"):
+                    h_val = int(native.Handle.ToInt64())
+                    if h_val:
+                        self._native_hwnd = h_val
+                        return h_val
+            except Exception:
+                pass
         try:
             import ctypes
+            from ctypes import wintypes
 
-            return int(ctypes.windll.user32.FindWindowW(None, "N.O.V.A. — Tactical Desktop AI") or 0)
+            user32 = ctypes.windll.user32
+            for title_try in ("N.O.V.A. — Tactical Desktop AI", "N.O.V.A. — Tactical HUD"):
+                found = int(user32.FindWindowW(None, title_try) or 0)
+                if found:
+                    self._native_hwnd = found
+                    return found
+
+            my_pid = os.getpid()
+            matched: List[int] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _enum_cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == my_pid:
+                    buf = ctypes.create_unicode_buffer(256)
+                    user32.GetWindowTextW(hwnd, buf, 256)
+                    if "n.o.v.a" in buf.value.lower():
+                        matched.append(int(hwnd))
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+            if matched:
+                self._native_hwnd = matched[0]
+                return matched[0]
         except Exception:
-            return 0
+            pass
+        return 0
+
+    def _compute_mini_rect(self, mini_sz: int = 152, margin: int = 20) -> Tuple[int, int, int, int]:
+        if sys.platform != "win32":
+            return (1100, 560, mini_sz, mini_sz)
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            wa = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0)
+            tx = max(wa.left + 8, wa.right - mini_sz - margin)
+            ty = max(wa.top + 8, wa.bottom - mini_sz - margin)
+            return (int(tx), int(ty), int(mini_sz), int(mini_sz))
+        except Exception:
+            return (1100, 560, mini_sz, mini_sz)
 
     def set_mini_mode(self, enabled: bool) -> Dict[str, Any]:
         want = bool(enabled)
+        applied_rect: Tuple[int, int, int, int] = (0, 0, 0, 0)
+        method_used = "none"
         with self._win_lock:
             self._mini_mode = want
+            win = self._webview_window
+            native = getattr(win, "native", None) if win is not None else None
+            tx, ty, mini_w, mini_h = self._compute_mini_rect(152, 20)
+
+            winforms_ok = False
+            if native is not None and sys.platform == "win32":
+                try:
+                    import System
+                    import System.Drawing as Drawing
+                    import System.Windows.Forms as WinForms
+
+                    done_evt = threading.Event()
+                    err_box: List[str] = []
+
+                    def _apply_winforms() -> None:
+                        try:
+                            if want:
+                                b = native.Bounds
+                                if b.Width >= 300 and b.Height >= 240:
+                                    self._saved_geom = (int(b.X), int(b.Y), int(b.Width), int(b.Height))
+                                if self._saved_border_style is None:
+                                    self._saved_border_style = native.FormBorderStyle
+                                if self._saved_min_size is None:
+                                    self._saved_min_size = native.MinimumSize
+                                native.WindowState = WinForms.FormWindowState.Normal
+                                native.MinimumSize = Drawing.Size(120, 120)
+                                native.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
+                                native.TopMost = True
+                                native.Bounds = Drawing.Rectangle(tx, ty, mini_w, mini_h)
+                            else:
+                                native.TopMost = False
+                                if self._saved_border_style is not None:
+                                    native.FormBorderStyle = self._saved_border_style
+                                    self._saved_border_style = None
+                                if self._saved_min_size is not None:
+                                    native.MinimumSize = self._saved_min_size
+                                    self._saved_min_size = None
+                                sx, sy, sw, sh = self._saved_geom
+                                native.Bounds = Drawing.Rectangle(sx, sy, sw, sh)
+                            native.Refresh()
+                            if hasattr(native, "Handle"):
+                                self._native_hwnd = int(native.Handle.ToInt64())
+                        except Exception as inner_exc:
+                            err_box.append(str(inner_exc))
+                        finally:
+                            done_evt.set()
+
+                    if getattr(native, "InvokeRequired", False):
+                        native.Invoke(System.Action(_apply_winforms))
+                        done_evt.wait(timeout=2.0)
+                    else:
+                        _apply_winforms()
+
+                    if err_box:
+                        event_bus.log("WARNING", "nova_server", f"WinForms mini_mode invoke note: {err_box[0]}")
+                    else:
+                        winforms_ok = True
+                        method_used = "winforms_invoke"
+                        applied_rect = (tx, ty, mini_w, mini_h) if want else self._saved_geom
+                except Exception as wf_exc:
+                    event_bus.log("INFO", "nova_server", f"WinForms direct control unavailable ({wf_exc}); using Win32 fallback.")
+
             hwnd = self._get_win_hwnd()
             if sys.platform == "win32" and hwnd:
                 try:
@@ -248,45 +372,55 @@ class NovaRuntime:
                     HWND_NOTOPMOST = -2
                     SWP_FRAMECHANGED = 0x0020
                     SWP_SHOWWINDOW = 0x0040
-                    SPI_GETWORKAREA = 0x0030
+                    SW_RESTORE = 9
 
                     if want:
-                        rect = wintypes.RECT()
-                        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                            w_cur = max(600, rect.right - rect.left)
-                            h_cur = max(400, rect.bottom - rect.top)
-                            self._saved_geom = (rect.left, rect.top, w_cur, h_cur)
-                        cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-                        if self._saved_style is None:
-                            self._saved_style = cur_style
-                        new_style = cur_style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
-                        user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
-
-                        wa = wintypes.RECT()
-                        user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0)
-                        mini_sz = 152
-                        tx = max(wa.left + 12, wa.right - mini_sz - 24)
-                        ty = max(wa.top + 12, wa.bottom - mini_sz - 24)
-                        user32.SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, mini_sz, mini_sz, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+                        if not winforms_ok:
+                            rect = wintypes.RECT()
+                            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                                w_cur = rect.right - rect.left
+                                h_cur = rect.bottom - rect.top
+                                if w_cur >= 300 and h_cur >= 240:
+                                    self._saved_geom = (rect.left, rect.top, w_cur, h_cur)
+                            cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+                            if self._saved_style is None:
+                                self._saved_style = cur_style
+                            user32.ShowWindow(hwnd, SW_RESTORE)
+                            new_style = cur_style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+                            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+                        user32.SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, mini_w, mini_h, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+                        applied_rect = (tx, ty, mini_w, mini_h)
+                        if not winforms_ok:
+                            method_used = "win32_setwindowpos"
                     else:
-                        if self._saved_style is not None:
+                        if not winforms_ok and self._saved_style is not None:
                             user32.SetWindowLongW(hwnd, GWL_STYLE, self._saved_style)
                             self._saved_style = None
                         sx, sy, sw, sh = self._saved_geom
                         user32.SetWindowPos(hwnd, HWND_NOTOPMOST, sx, sy, sw, sh, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+                        applied_rect = (sx, sy, sw, sh)
+                        if not winforms_ok:
+                            method_used = "win32_setwindowpos"
                 except Exception as exc:
                     event_bus.log("WARNING", "nova_server", f"Win32 mini_mode toggle failed: {exc}")
 
-            win = self._webview_window
-            if win is not None:
+            if win is not None and not winforms_ok:
                 try:
                     win.on_top = want
+                    if want:
+                        win.resize(mini_w, mini_h)
+                        win.move(tx, ty)
+                    else:
+                        sx, sy, sw, sh = self._saved_geom
+                        win.resize(sw, sh)
+                        win.move(sx, sy)
                 except Exception:
                     pass
 
-        event_bus.emit("mini_mode", {"enabled": want})
+        event_bus.log("INFO", "nova_server", f"Mini mode={'ON' if want else 'OFF'} (method={method_used}, hwnd={hwnd}, rect={applied_rect})")
+        event_bus.emit("mini_mode", {"enabled": want, "rect": list(applied_rect), "method": method_used})
         msg = "Switched to Mini Orb Mode, Boss." if want else "Expanded back to full HUD, Boss."
-        return {"ok": True, "mini_mode": want, "message": msg}
+        return {"ok": True, "mini_mode": want, "hwnd": hwnd, "rect": list(applied_rect), "method": method_used, "message": msg}
 
     def move_window_delta(self, dx: int, dy: int) -> Dict[str, Any]:
         if sys.platform != "win32":
@@ -879,6 +1013,20 @@ async def api_code_save(req: SaveCodeRequest):
 async def api_confirm(req: ConfirmRequest):
     res = get_runtime().execute_confirmation(req.confirm_id, req.approved)
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+@app.get("/api/autofix/pending")
+async def api_autofix_pending():
+    pf = auto_fixer.get_pending()
+    return {"ok": True, "pending_fix": pf.to_dict() if pf else None}
+
+@app.post("/api/autofix/execute")
+async def api_autofix_execute():
+    return auto_fixer.execute_pending_fix(exports_dir=BASE_DIR / "exports")
+
+@app.post("/api/autofix/clear")
+async def api_autofix_clear():
+    auto_fixer.clear_pending()
+    return {"ok": True}
 
 @app.post("/api/analyze/local")
 async def api_analyze_local(req: LocalAnalyzeRequest):

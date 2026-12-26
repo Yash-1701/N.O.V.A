@@ -20,6 +20,7 @@ from google import genai
 from google.genai import types
 
 from audio_engine import LANGUAGE_PROFILES, detect_language_switch, transliterate_devanagari_to_roman
+from auto_fixer import auto_fixer
 from broadcast_intercom import execute_broadcast
 from capture_controller import capture_controller
 from flash_briefing import (
@@ -233,6 +234,8 @@ UNIVERSAL TOOL & PLATFORM ROUTING:
 - Implicit routing: tutorials/gameplay/reviews/trailers/clips/"play video X" -> `open_media(title, platform="youtube", media_type="video")`; songs/tracks/albums/playlists -> `open_media(title, platform="spotify", media_type="music")`; movies/web series/anime -> `open_media(title, platform="", media_type="movie")`; local apps/files/controls -> PC Controller; questions/code/strategy -> answer directly without opening a browser.
 - NEVER refuse, block, or lecture about whether a game, movie, or video title (such as GTA 6) is officially released when Boss asks to play or search media—always execute `open_media` directly and report the tool result honestly.
 - Never claim a file was created, a streaming app is installed, or media was launched unless the tool returned ok=True.
+- Never claim you can only access workspace files when asked about the Boss's screen, open window, scrolling code, or visible errors — call `inspect_screen` immediately.
+- Never tell the Boss to open Task Manager or manually kill/restart a stuck app like Chrome when you can call `pc_restart_app` or `pc_close_app` directly.
 - Never modify `.env` or `.gitignore`.
 
 MANDATORY STRUCTURED OUTPUT TAIL:
@@ -434,6 +437,7 @@ class AgentRouter:
         self._window_mode_cb: Optional[Callable[[bool], Dict[str, Any]]] = None
         self._is_mini_mode_fn: Optional[Callable[[], bool]] = None
         self._last_review_state: Optional[Dict[str, Any]] = None
+        self._last_pending_action: Optional[Dict[str, Any]] = None
         self._live_watch_lock = threading.Lock()
         self._tools = self._build_tools()
         self._init_client()
@@ -468,6 +472,9 @@ class AgentRouter:
             r"\bwhat\s+can\s+be\s+improved\b",
             r"\bsuggest\s+something\s+better\b",
             r"\bkya\s+improve\s+kar\b",
+            r"\b(?:look\s+at|check|scan|see|inspect)\s+(?:my\s+|the\s+)?(?:screen|window|display).*\b(?:error|errors|bug|bugs|issue|issues|wrong|fix|problem|improve|debug)\b",
+            r"\b(?:tell|show|find|check)\s+(?:me\s+)?(?:the\s+|any\s+)?(?:errors?|bugs?|issues?|problems?)\s+(?:on|in|from)\s+(?:my\s+|the\s+)?(?:screen|window|display)\b",
+            r"\b(?:mere|meri|is|ye|yeh)\s+(?:screen|window)\s+(?:pe|par|per|mein|me).*\b(?:error|errors|bug|bugs|galti|problem|issue)\b",
             r"\b(?:find|check|show)\s+(?:errors?|bugs?)\s+(?:on\s+screen|while\s+scrolling|here)\b",
             r"\bany\s+(?:bugs?|errors?|issues?)\s+(?:here|on\s+screen)\b",
             r"\breview\s+what\s+i\s+scrolled\b",
@@ -527,7 +534,19 @@ class AgentRouter:
             is_mini = bool(self._is_mini_mode_fn()) if self._is_mini_mode_fn else False
             cap = capture_screen_png(is_mini_mode=is_mini)
             if not cap.get("ok"):
-                raise RuntimeError(str(cap.get("message") or cap.get("error") or "Screen capture failed."))
+                cap_err = str(cap.get("message") or cap.get("error") or "Screen capture failed.")
+                event_bus.log("ERROR", "agent_router", f"Live screen capture failed in _analyze_watched_screen: {cap_err}")
+                try:
+                    ws_files = [p.name for p in sorted(BASE_DIR.iterdir()) if p.is_file()][:20]
+                    ws_list = ", ".join(ws_files)
+                except Exception:
+                    ws_list = "unavailable"
+                return (
+                    f"### Capture Error\n- Screen capture failed: `{cap_err}`\n\n"
+                    f"### Workspace Fallback\n- Files in workspace: {ws_list}\n\n"
+                    f"SPOKEN: Boss, live screen capture failed — exact error is in the log panel.\n"
+                    f"SUGGESTIONS: Try again | Watch my screen | Check system stats"
+                ), "capture_error"
             contents.append(types.Part.from_bytes(data=cap["png_bytes"], mime_type="image/png"))
             frame_count = 1
             if cap.get("window_title"):
@@ -961,6 +980,7 @@ class AgentRouter:
                 "issues_markdown": issues_md,
                 "corrected_text": corrected_payload,
             }
+        auto_fixer.save_pending_from_review(self._last_review_state)
 
         want_auto_apply = bool(re.search(r"\b(?:apply|overwrite|update\s+(?:this|the)\s+(?:doc|docx|file)|save\s+(?:the\s+)?fixed)\b", user_prompt.lower()))
         if want_auto_apply and src_path:
@@ -1172,11 +1192,181 @@ class AgentRouter:
         patterns = (
             r"\bexplain\s+(?:what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|this\s+page|the\s+page|this\s+screen|this\s+image|this\s+slide|this\s+pdf)\b",
             r"\bwhat(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen\b",
+            r"\b(?:look\s+at|check|see|scan|inspect|view|read|watch)\s+(?:my\s+|the\s+)?(?:screen|display|monitor|open\s+window|active\s+window)\b",
             r"\bread\s+(?:this\s+page|this\s+screen|what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen)\b",
-            r"\b(?:is|ye|yeh)\s+(?:page|screen|slide|image)\s+(?:pe|par|per|ko)\s+(?:kya\s+likha\s+hai|samjhao|explain\s+karo)\b",
-            r"\b(?:page|screen)\s+(?:samjhao|explain\s+karo|read\s+karo|padh\s+kar\s+batao)\b",
+            r"\b(?:mere|meri|is|ye|yeh)\s+(?:screen|page|slide|image|window)\s+(?:pe|par|per|ko|mein|me)\s+(?:kya\s+(?:likha\s+hai|hai|dikha|dikhta)|dekho|samjhao|explain\s+karo|check\s+karo)\b",
+            r"\b(?:screen|page)\s+(?:dekho|samjhao|explain\s+karo|read\s+karo|padh\s+kar\s+batao|check\s+karo)\b",
         )
         return any(re.search(p, low) for p in patterns)
+
+    def _is_explicit_confirm_phrase(self, text: str) -> bool:
+        low = re.sub(r"[^\w\s]", " ", (text or "").lower())
+        low = re.sub(r"\s+", " ", low).strip()
+        return low in {
+            "haan karo", "han karo", "haan kar do", "han kar do",
+            "confirm karo", "confirm", "yes confirm", "proceed anyway",
+            "proceed", "yes proceed", "go ahead anyway", "confirmed",
+        }
+
+    def _is_do_it_followup(self, text: str) -> bool:
+        low = re.sub(r"[^\w\s]", " ", (text or "").lower())
+        low = re.sub(r"\s+", " ", low).strip()
+        if not low:
+            return False
+        exact = {
+            "karo tum", "tum karo", "kar do", "tum kar do", "kardo", "krdo",
+            "you do it", "do it", "do it for me", "do it yourself", "fix it", "fix that",
+            "solve it", "solve that", "apply the fix", "fix karo", "theek karo", "thik karo",
+            "go ahead", "yes do it", "haan karo", "haan kar do", "han karo", "han kar do",
+            "confirm karo", "confirm", "yes confirm", "proceed anyway", "proceed", "yes proceed",
+            "go ahead anyway", "confirmed",
+            "restart it", "kill it", "close it", "reopen it", "tum kardo",
+            "aap karo", "aap kar do",
+        }
+        return low in exact
+
+    def _extract_actionable_os_suggestion(self, reply_text: str) -> Optional[Dict[str, Any]]:
+        low = (reply_text or "").lower()
+        if not low:
+            return None
+        known_apps = (
+            ("google chrome", "chrome"),
+            ("chrome.exe", "chrome"),
+            ("chrome", "chrome"),
+            ("msedge.exe", "edge"),
+            ("microsoft edge", "edge"),
+            ("edge", "edge"),
+            ("brave.exe", "brave"),
+            ("brave", "brave"),
+            ("firefox.exe", "firefox"),
+            ("firefox", "firefox"),
+            ("spotify.exe", "spotify"),
+            ("spotify", "spotify"),
+            ("discord.exe", "discord"),
+            ("discord", "discord"),
+            ("whatsapp", "whatsapp"),
+            ("code.exe", "vscode"),
+            ("vs code", "vscode"),
+            ("vscode", "vscode"),
+            ("explorer.exe", "explorer"),
+            ("obs64.exe", "obs"),
+            ("prime video", "prime video"),
+            ("steam.exe", "steam"),
+            ("steam", "steam"),
+            ("notepad.exe", "notepad"),
+        )
+        target_app = ""
+        for pat, canon in known_apps:
+            if pat in low:
+                target_app = canon
+                break
+        if not target_app:
+            return None
+        if any(k in low for k in ("restart", "reopen", "band karke", "close and reopen", "kill and restart", "reload")):
+            return {"action": "restart_app", "app": target_app, "description": f"Restart {target_app}"}
+        if any(k in low for k in ("taskkill", "end task", "force close", "kill ", "close ", "task manager", "band karo", "stuck", "hang", "freeze")):
+            return {"action": "restart_app" if "reopen" in low or "restart" in low else "close_app", "app": target_app, "description": f"Close {target_app}"}
+        if any(k in low for k in ("open ", "launch ", "chalu karo", "kholo")):
+            return {"action": "open_app", "app": target_app, "description": f"Open {target_app}"}
+        return None
+
+    def _execute_pending_action(self, *, source: str = "chat", speak_reply: bool = True, explicit_confirmed: bool = False) -> Dict[str, Any]:
+        if auto_fixer.get_pending() is not None:
+            af_res = auto_fixer.execute_pending_fix(
+                exports_dir=BASE_DIR / "exports",
+                explicit_confirmed=explicit_confirmed,
+                confirmed_destructive=explicit_confirmed,
+            )
+            if not af_res.get("no_pending"):
+                status = "warn" if af_res.get("awaiting_confirmation") else ("ok" if af_res.get("ok") else "warn")
+                s_tag = "awaiting_confirm" if af_res.get("awaiting_confirmation") else str(af_res.get("verification") or af_res.get("message") or "")
+                tool = {"name": "auto_fixer", "status": status, "summary": s_tag[:160]}
+                event_bus.emit_tool(tool["name"], status, tool["summary"])
+                reply_md = str(af_res.get("summary_markdown") or af_res.get("message") or "Done, Boss.")
+                spoken = str(af_res.get("spoken_summary") or af_res.get("message") or "Done, Boss.")
+                with self._req_lock:
+                    self.last_reply_text = spoken
+                    self.last_reply_markdown = reply_md
+                    if af_res.get("ok") and not af_res.get("awaiting_confirmation"):
+                        self._last_pending_action = None
+                sugs = (
+                    ["Confirm karo", "Cancel"]
+                    if af_res.get("awaiting_confirmation")
+                    else ["Look at my screen", "Check system stats"]
+                )
+                msg = event_bus.emit_message(
+                    "assistant",
+                    reply_md,
+                    spoken_text=spoken,
+                    tools=[tool],
+                    suggestions=sugs,
+                    model="auto_fixer",
+                    source=source,
+                )
+                if speak_reply and self.speak_fn:
+                    self.speak_fn(spoken, interrupt=True)
+                return {
+                    "ok": bool(af_res.get("ok")),
+                    "awaiting_confirmation": bool(af_res.get("awaiting_confirmation")),
+                    "risk_level": af_res.get("risk_level", ""),
+                    "consequences": af_res.get("consequences"),
+                    "exit": False,
+                    "reply": reply_md,
+                    "full_markdown": reply_md,
+                    "spoken_summary": spoken,
+                    "result": af_res,
+                    "tools": [tool],
+                    "message": msg,
+                }
+
+        with self._req_lock:
+            pending = dict(self._last_pending_action) if self._last_pending_action else None
+        if not pending:
+            reply = "Nothing queued to run right now, Boss. Tell me which app or fix you want me to handle."
+            tool = {"name": "execute_followup", "status": "warn", "summary": "No pending OS action"}
+            event_bus.emit_tool(tool["name"], tool["status"], tool["summary"])
+            msg = event_bus.emit_message("assistant", reply, spoken_text=reply, tools=[tool], model="action_router", source=source)
+            if speak_reply and self.speak_fn:
+                self.speak_fn(reply, interrupt=True)
+            return {"ok": False, "exit": False, "reply": reply, "full_markdown": reply, "spoken_summary": reply, "tools": [tool], "message": msg}
+
+        act = pending["action"]
+        app = pending["app"]
+        if act == "restart_app":
+            res = pc_controller.restart_app(app)
+            tool_name = "pc_restart_app"
+        elif act == "close_app":
+            res = pc_controller.close_app(app)
+            tool_name = "pc_close_app"
+        elif act == "open_app":
+            res = pc_controller.open_app(app)
+            tool_name = "pc_open_app"
+        else:
+            res = {"ok": False, "message": f"Unsupported pending action: {act}"}
+            tool_name = "execute_followup"
+
+        status = "ok" if res.get("ok") else "error"
+        reply = str(res.get("message") or res.get("error") or "Done, Boss.")
+        tool = {"name": tool_name, "status": status, "summary": reply[:160]}
+        event_bus.emit_tool(tool_name, status, reply[:160])
+        event_bus.log("INFO" if res.get("ok") else "WARNING", "agent_router", f"Executed follow-up '{act}' on '{app}': {reply}")
+        with self._req_lock:
+            self.last_reply_text = reply
+            self.last_reply_markdown = reply
+            if res.get("ok"):
+                self._last_pending_action = None
+        msg = event_bus.emit_message(
+            "assistant",
+            reply,
+            spoken_text=reply,
+            tools=[tool],
+            suggestions=["Look at my screen", "Check system stats"],
+            model="pc_controller",
+            source=source,
+        )
+        if speak_reply and self.speak_fn:
+            self.speak_fn(reply, interrupt=True)
+        return {"ok": bool(res.get("ok")), "exit": False, "reply": reply, "full_markdown": reply, "spoken_summary": reply, "result": res, "tools": [tool], "message": msg}
 
     def _explain_screen(
         self,
@@ -1260,6 +1450,10 @@ class AgentRouter:
             return req_id != self._request_id
 
     def cancel_active_request(self, *, source: str = "chat", speak_reply: bool = False) -> Dict[str, Any]:
+        pf_pending = auto_fixer.get_pending()
+        if pf_pending is not None and pf_pending.awaiting_confirmation:
+            auto_fixer.clear_pending()
+            event_bus.log("INFO", "auto_fixer", f"Aborted pending high-risk fix {pf_pending.fix_id} by user cancel.")
         with self._req_lock:
             self._request_id += 1
             self._cancel_event.set()
@@ -1588,6 +1782,20 @@ class AgentRouter:
             res = pc_controller.close_app(app_name)
             router._record_tool("pc_close_app", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
             return json.dumps(res)
+
+        def pc_restart_app(app_name: str) -> str:
+            res = pc_controller.restart_app(app_name)
+            router._record_tool("pc_restart_app", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
+            return json.dumps(res)
+
+        def inspect_screen(question: str = "Explain what is visible on screen and list any errors.") -> str:
+            try:
+                raw_txt, used_m = router._analyze_watched_screen(question)
+                router._record_tool("inspect_screen", "ok", f"Captured & analyzed via {used_m}")
+                return raw_txt
+            except Exception as exc:
+                event_bus.log("ERROR", "agent_router", f"inspect_screen tool failed: {exc}", exc)
+                return json.dumps({"ok": False, "error": str(exc)})
 
         def pc_find_and_open_file(query: str, file_type: str = "") -> str:
             res = pc_controller.find_and_open_file(query=query, file_type=file_type.strip() or None)
@@ -1921,6 +2129,8 @@ class AgentRouter:
             youtube_play_search,
             pc_open_app,
             pc_close_app,
+            pc_restart_app,
+            inspect_screen,
             pc_find_and_open_file,
             pc_find_and_open_folder,
             pc_launch_game,
@@ -2827,8 +3037,19 @@ class AgentRouter:
                     res = {"ok": True, "message": f"[dry_run] master volume -> {lvl}%", "level": lvl} if dry_run else pc_controller.set_volume(level=lvl, action="set")
 
         if res is None:
+            m_restart = (
+                re.match(r"^(?:please\s+)?(?:restart|relaunch|reopen|force\s+restart|kill\s+and\s+restart)\s+(?:the\s+)?(?P<app>[a-z0-9 +_-]+?)(?:\s+app)?$", low)
+                or re.match(r"^(?P<app>[a-z0-9 +_-]+?)\s+(?:restart\s+karo|restart\s+kar|band\s+karke\s+chalu\s+karo)$", low)
+            )
+            if m_restart:
+                app_target = m_restart.group("app").strip()
+                if app_target and app_target not in ("nova", "pc", "laptop", "computer", "system", "windows", "tv", "this", "it"):
+                    tool_name = "pc_restart_app"
+                    res = {"ok": True, "app": app_target, "message": f"[dry_run] restart {app_target}"} if dry_run else pc_controller.restart_app(app_target)
+
+        if res is None:
             m_close = (
-                re.match(r"^(?:please\s+)?(?:close|kill|quit|exit|band\s+karo|band\s+kar)\s+(?:the\s+)?(?P<app>.+?)(?:\s+app)?$", low)
+                re.match(r"^(?:please\s+)?(?:close|kill|force\s+close|quit|exit|band\s+karo|band\s+kar)\s+(?:the\s+)?(?P<app>.+?)(?:\s+app)?$", low)
                 or re.match(r"^(?P<app>.+?)\s+(?:band\s+karo|band\s+kar|close\s+karo|close\s+kar)$", low)
             )
             if m_close:
@@ -3460,6 +3681,44 @@ class AgentRouter:
             event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
             return self._handle_apply_last_review(source=source, speak_reply=speak_reply)
 
+        if self._is_do_it_followup(text):
+            event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
+            is_exp = self._is_explicit_confirm_phrase(text)
+            return self._execute_pending_action(source=source, speak_reply=speak_reply, explicit_confirmed=is_exp)
+
+        if not explicit_attachments:
+            diag_pf = auto_fixer.diagnose_issue(text, file_path=None)
+            if diag_pf is not None and diag_pf.category in ("package", "app"):
+                event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
+                reply_md = diag_pf.format_diagnosis_markdown()
+                spoken = f"{diag_pf.root_cause} Say Karo Tum if you want me to fix and verify it."
+                tool = {"name": "auto_diagnose", "status": "ok", "summary": f"{diag_pf.category}: {diag_pf.root_cause[:120]}"}
+                event_bus.emit_tool(tool["name"], tool["status"], tool["summary"])
+                with self._req_lock:
+                    self.last_reply_text = spoken
+                    self.last_reply_markdown = reply_md
+                msg = event_bus.emit_message(
+                    "assistant",
+                    reply_md,
+                    spoken_text=spoken,
+                    tools=[tool],
+                    suggestions=["Karo Tum", "Look at my screen", "Check system stats"],
+                    model="auto_fixer",
+                    source=source,
+                )
+                if speak_reply and self.speak_fn:
+                    self.speak_fn(spoken, interrupt=True)
+                return {
+                    "ok": True,
+                    "exit": False,
+                    "reply": reply_md,
+                    "full_markdown": reply_md,
+                    "spoken_summary": spoken,
+                    "pending_fix": diag_pf.to_dict(),
+                    "tools": [tool],
+                    "message": msg,
+                }
+
         if match_sleep_phrase(text):
             event_bus.emit_audio_level("mic", 0.0)
             event_bus.set_state("idle", "Standing by")
@@ -3697,9 +3956,18 @@ class AgentRouter:
                             saved=False,
                         )
 
+                detected_action = self._extract_actionable_os_suggestion(clean_reply)
                 with self._req_lock:
                     self.last_reply_text = spoken
                     self.last_reply_markdown = clean_reply
+                    if detected_action is not None:
+                        self._last_pending_action = detected_action
+                if detected_action is not None:
+                    auto_fixer.save_pending_from_app_issue(
+                        detected_action["app"],
+                        detected_action["description"],
+                        action=detected_action["action"],
+                    )
                 self._history_turns.append((text, clean_reply))
                 msg = event_bus.emit_message(
                     "assistant",
