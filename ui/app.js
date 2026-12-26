@@ -1174,6 +1174,91 @@
 
 
 
+  function appendDeliverableCard(d) {
+    if (!d || !d.file_path) return;
+    if (els.emptyState) els.emptyState.hidden = true;
+    const card = document.createElement('div');
+    card.className = 'deliverable-card';
+
+    const head = document.createElement('div');
+    head.className = 'deliverable-head';
+    const plat = document.createElement('span');
+    plat.className = 'deliverable-plat';
+    plat.textContent = `APP • ${String(d.platform_label || d.platform_key || 'FILE').toUpperCase()}`;
+    const fname = document.createElement('span');
+    fname.className = 'badge';
+    fname.textContent = d.filename || '';
+    head.append(plat, fname);
+
+    if (d.stats_label) {
+      const statsEl = document.createElement('div');
+      statsEl.className = 'deliverable-stats';
+      statsEl.textContent = d.stats_label;
+      card.append(head, statsEl);
+    } else {
+      card.append(head);
+    }
+
+    const displayPath = d.project_dir || d.file_path;
+    const pathEl = document.createElement('div');
+    pathEl.className = 'deliverable-path';
+    pathEl.textContent = displayPath;
+
+    const actions = document.createElement('div');
+    actions.className = 'deliverable-actions';
+
+    const openFileBtn = document.createElement('button');
+    openFileBtn.type = 'button';
+    openFileBtn.className = 'btn btn-primary btn-sm';
+    openFileBtn.textContent = 'Open File';
+    openFileBtn.addEventListener('click', () => {
+      fetch('/api/deliverable/open-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: d.file_path }),
+      }).catch((e) => appendLog({ level: 'ERROR', source: 'deliverable', message: String(e) }));
+    });
+
+    const openFolderBtn = document.createElement('button');
+    openFolderBtn.type = 'button';
+    openFolderBtn.className = 'btn btn-ghost btn-sm';
+    openFolderBtn.textContent = 'Open Folder';
+    openFolderBtn.addEventListener('click', () => {
+      fetch('/api/deliverable/open-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: displayPath }),
+      }).catch((e) => appendLog({ level: 'ERROR', source: 'deliverable', message: String(e) }));
+    });
+
+    const copySumBtn = document.createElement('button');
+    copySumBtn.type = 'button';
+    copySumBtn.className = 'btn btn-ghost btn-sm';
+    copySumBtn.textContent = 'Copy Summary';
+    copySumBtn.addEventListener('click', async () => {
+      const statsPart = d.stats_label ? ` (${d.stats_label})` : '';
+      const txt = `${d.platform_label || ''}${statsPart}: ${displayPath}\n${d.summary || ''}`.trim();
+      let ok = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+          ok = true;
+        } else {
+          ok = legacyCopy(txt);
+        }
+      } catch {
+        ok = legacyCopy(txt);
+      }
+      copySumBtn.textContent = ok ? 'Copied!' : 'Failed';
+      setTimeout(() => { copySumBtn.textContent = 'Copy Summary'; }, 2000);
+    });
+
+    actions.append(openFileBtn, openFolderBtn, copySumBtn);
+    card.append(head, pathEl, actions);
+    els.chatStream.appendChild(card);
+    els.chatStream.scrollTop = els.chatStream.scrollHeight;
+  }
+
   function handleEvent(ev) {
     switch (ev.type) {
       case 'snapshot':
@@ -1201,6 +1286,12 @@
         break;
       case 'watch_alert':
         appendLog({ level: 'WARNING', source: 'watch', message: ev.message || 'New issue spotted on screen.' });
+        break;
+      case 'deliverable':
+        appendDeliverableCard(ev);
+        break;
+      case 'deliverable_progress':
+        setHudState('thinking', ev.label || `Writing section ${ev.step || 1}/${ev.total || 1}...`);
         break;
       case 'mini_mode':
         applyMiniMode(Boolean(ev.enabled));

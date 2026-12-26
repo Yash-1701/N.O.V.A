@@ -48,6 +48,21 @@ from nova_store import (
     parse_trigger_datetime,
 )
 from pc_controller import COMMON_SITES, pc_controller
+from platform_executor import (
+    DESKTOP_DIR,
+    PLATFORM_SPECS,
+    build_balance_sheet_xlsx,
+    build_code_file,
+    build_code_project,
+    build_docx_file,
+    build_tally_template,
+    build_xlsx_file,
+    classify_creation_task,
+    detect_platform_from_text,
+    discover_platform,
+    estimate_target_pages,
+    launch_platform,
+)
 from screen_doc_helper import (
     apply_review_changes,
     capture_review_source,
@@ -1050,6 +1065,453 @@ class AgentRouter:
         if speak_reply and self.speak_fn:
             self.speak_fn(spoken, interrupt=True)
         return {"ok": bool(res.get("ok")), "exit": False, "reply": reply_md, "full_markdown": reply_md, "spoken_summary": spoken, "result": res, "tools": [tool], "message": msg}
+
+    def _is_platform_task_request(self, text: str) -> Optional[Dict[str, Any]]:
+        if self._is_review_or_debug_request(text):
+            return None
+        return classify_creation_task(text)
+
+    def _parse_json_object(self, raw_text: str) -> Optional[Dict[str, Any]]:
+        cleaned = (raw_text or "").strip()
+        m_fence = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", cleaned, flags=re.IGNORECASE)
+        if m_fence:
+            cleaned = m_fence.group(1)
+        else:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start >= 0 and end > start:
+                cleaned = cleaned[start : end + 1]
+        try:
+            data = json.loads(cleaned)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _gemini_text(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = 4096,
+        temperature: float = 0.25,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+        tag: str = "task",
+    ) -> Tuple[str, str]:
+        errors: List[str] = []
+        for model_name in MODEL_CHAIN:
+            if self._is_request_stale(req_id, cancel_evt):
+                return "", "cancelled"
+            if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                continue
+            try:
+                resp = self.client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(temperature=temperature, max_output_tokens=max_tokens),
+                )
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
+                txt = (resp.text or "").strip()
+                if txt:
+                    return txt, f"{model_name}+{tag}"
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{model_name} -> {err_str}")
+                event_bus.log("WARNING", "agent_router", f"Platform task ({tag}) via {model_name} failed", exc)
+                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
+                    self._model_cooldowns[model_name] = time.time() + 60.0
+                continue
+        raise RuntimeError(f"All Gemini models failed for {tag}: " + " | ".join(errors))
+
+    def _extract_project_files(self, raw_text: str, default_ext: str = ".py") -> Tuple[str, str, List[Dict[str, str]]]:
+        txt = (raw_text or "").strip()
+        m_proj = re.search(r"(?im)^PROJECT:\s*([^\r\n`]+)", txt)
+        m_sum = re.search(r"(?im)^SUMMARY:\s*([^\r\n]+)", txt)
+        proj_name = m_proj.group(1).strip(" `\"'") if m_proj else ""
+        sum_txt = m_sum.group(1).strip() if m_sum else ""
+
+        files: List[Dict[str, str]] = []
+        pattern = re.compile(
+            r"(?im)^(?:FILE|FILENAME):\s*`?([^\r\n`]+?)`?\s*\r?\n```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)\r?\n```"
+        )
+        for m in pattern.finditer(txt):
+            fp = m.group(1).strip(" `\"'")
+            code = m.group(2)
+            if fp and code.strip():
+                files.append({"path": fp, "content": code})
+
+        if not files:
+            data = self._parse_json_object(txt)
+            if data and isinstance(data.get("files"), list):
+                proj_name = str(data.get("project_name") or proj_name)
+                sum_txt = str(data.get("summary") or sum_txt)
+                for item in data["files"]:
+                    if isinstance(item, dict) and item.get("content"):
+                        files.append({
+                            "path": str(item.get("path") or f"main{default_ext}"),
+                            "content": str(item.get("content")),
+                        })
+
+        if not files:
+            blocks = extract_code_blocks(txt)
+            non_json = [b for b in blocks if b.get("language", "").lower() != "json"]
+            pick = non_json[0] if non_json else (blocks[0] if blocks else None)
+            if pick and pick.get("code", "").strip():
+                files.append({"path": f"nova_app{default_ext}", "content": pick["code"]})
+
+        return proj_name, sum_txt, files
+
+    def _run_platform_task(
+        self,
+        user_prompt: str,
+        task_info: Any,
+        *,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+
+        if isinstance(task_info, str):
+            platform_key = task_info
+            subtype = "code" if platform_key in ("antigravity", "android_studio", "vscode") else platform_key
+            target_pages = estimate_target_pages(user_prompt)
+            is_script = False
+            is_project = False
+        else:
+            platform_key = str(task_info.get("platform_key") or "word")
+            subtype = str(task_info.get("subtype") or platform_key)
+            target_pages = int(task_info.get("target_pages") or 0)
+            is_script = bool(task_info.get("is_script"))
+            is_project = bool(task_info.get("is_project"))
+
+        low = user_prompt.lower()
+        want_launch = not any(k in low for k in ("don't open", "do not open", "mat khol", "no launch", "without opening"))
+        out_dir = DESKTOP_DIR
+        spec_label = PLATFORM_SPECS.get(platform_key, {}).get("label", platform_key)
+        used_model = f"platform+{platform_key}"
+        deliv: Dict[str, Any] = {}
+        body_md = ""
+        spoken = ""
+
+        if platform_key in ("antigravity", "android_studio", "vscode"):
+            save_name, _ = self._extract_code_save_target(user_prompt)
+            ext_guess = ".py"
+            if "kotlin" in low:
+                ext_guess = ".kt"
+            elif "java" in low or platform_key == "android_studio":
+                ext_guess = ".java"
+            elif "c++" in low or "cpp" in low:
+                ext_guess = ".cpp"
+            elif "c#" in low:
+                ext_guess = ".cs"
+            elif "html" in low:
+                ext_guess = ".html"
+            elif "typescript" in low or re.search(r"\bts\b", low):
+                ext_guess = ".ts"
+            elif "javascript" in low or re.search(r"\bjs\b", low):
+                ext_guess = ".js"
+
+            proj_hint = "Create 2 to 3 well-organized runnable source files if helpful (avoid unnecessary README fluff)." if is_project else "Create 1 complete runnable source file (or 2 if clearly needed)."
+            gen_prompt = (
+                f"Build a complete, production-ready, fully functional solution for {spec_label}:\n"
+                f"Request: {user_prompt}\n"
+                f"{proj_hint}\n"
+                "Format STRICTLY as plain text header lines followed by fenced code blocks (NO JSON wrapper):\n"
+                "PROJECT: <clean_folder_name>\n"
+                "SUMMARY: <1 short sentence>\n\n"
+                f"FILE: <clean_filename{ext_guess}>\n"
+                "```<lang>\n<complete runnable code>\n```\n\n"
+                "Every file must contain COMPLETE runnable code with zero placeholders, zero truncation, and standard library modules wherever possible. Do NOT wrap the whole response in ```json."
+            )
+            raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=8192, req_id=req_id, cancel_evt=cancel_evt, tag=platform_key)
+            if used_model == "cancelled":
+                return "", "cancelled"
+
+            proj_parsed, sum_txt, files_list = self._extract_project_files(raw_gen, default_ext=ext_guess)
+            proj_name = save_name or proj_parsed or "NOVA_Project"
+            if not files_list:
+                raise RuntimeError("Gemini did not return valid runnable code blocks for the IDE task.")
+            if save_name and len(files_list) == 1:
+                files_list[0]["path"] = save_name
+
+            deliv = build_code_project(
+                proj_name,
+                files_list,
+                platform_key=platform_key,
+                output_dir=out_dir,
+                force_folder=is_project and len(files_list) > 1,
+                launch=want_launch,
+                summary=sum_txt,
+            )
+            open_phrase = "khol diya hai" if deliv.get("launched") else "save kar diya hai"
+            spoken = f"{deliv['filename']} {spec_label} mein Desktop par {open_phrase}, Boss."
+            preview_code = str(files_list[0].get("content") or "")
+            preview_lang = Path(str(files_list[0].get("path") or "main.py")).suffix.lstrip(".") or "python"
+            file_bullets = "\n".join(f"  - `{p}`" for p in deliv.get("files_list", []))
+            body_md = (
+                f"### Deliverable Ready ({spec_label})\n"
+                f"- **Stats:** `{deliv.get('stats_label', '')}`\n"
+                f"- **Saved Path:** `{deliv.get('project_dir') or deliv['file_path']}`\n"
+                + (f"- **Files:**\n{file_bullets}\n" if deliv.get("files_count", 1) > 1 else "")
+                + (f"- **Backup:** `{deliv['backup_path']}`\n" if deliv.get("backup_path") else "")
+                + f"- **Local Checks:** `{deliv.get('local_issues', 0)} issue(s)`\n"
+                + (f"\n```{preview_lang}\n{preview_code[:4500]}\n```" if preview_code else "")
+            )
+
+        elif platform_key == "word":
+            if target_pages > 3:
+                num_sections = max(4, min(18, target_pages if target_pages <= 12 else round(target_pages * 0.7)))
+                words_per_sec = max(300, min(750, round((target_pages * 360) / num_sections)))
+                outline_prompt = (
+                    f"Create a detailed chapter/section outline for a {target_pages}-page Word document on:\n"
+                    f"{user_prompt}\n"
+                    "Return ONLY valid JSON inside ```json ... ``` with schema:\n"
+                    f'{{"title": "...", "subtitle": "...", "filename": "clean_name.docx", "sections": [{{"title": "Section Title", "focus": "key points to cover", "target_words": {words_per_sec}}}]}}\n'
+                    f"Include exactly {num_sections} comprehensive, non-overlapping sections suitable for a {'script' if is_script else 'theory assignment / report'}. English/Roman script only."
+                )
+                event_bus.set_state("thinking", f"Planning {target_pages}-page outline...")
+                raw_outline, used_model = self._gemini_text(outline_prompt, max_tokens=2048, req_id=req_id, cancel_evt=cancel_evt, tag="word_outline")
+                if used_model == "cancelled":
+                    return "", "cancelled"
+                outline = self._parse_json_object(raw_outline) or {}
+                doc_title = str(outline.get("title") or "Comprehensive Document").strip()
+                doc_sub = str(outline.get("subtitle") or "").strip()
+                doc_fn = str(outline.get("filename") or doc_title).strip()
+                sections = outline.get("sections") if isinstance(outline.get("sections"), list) else []
+                if not sections:
+                    sections = [{"title": f"Section {i}", "focus": user_prompt, "target_words": words_per_sec} for i in range(1, num_sections + 1)]
+
+                chapters: List[Dict[str, str]] = []
+                total_sec = len(sections)
+                for idx, sec in enumerate(sections, start=1):
+                    if self._is_request_stale(req_id, cancel_evt):
+                        return "", "cancelled"
+                    s_title = str(sec.get("title") or f"Section {idx}").strip()
+                    s_focus = str(sec.get("focus") or "").strip()
+                    s_words = int(sec.get("target_words") or words_per_sec)
+                    event_bus.set_state("thinking", f"Writing section {idx}/{total_sec}...")
+                    event_bus.emit("deliverable_progress", {
+                        "step": idx,
+                        "total": total_sec,
+                        "label": f"Writing section {idx}/{total_sec}: {s_title}",
+                        "platform_label": "Microsoft Word",
+                    })
+                    style_note = (
+                        "Format as a production script using scene headings (SCENE X), [VISUAL: ...] cues, CHARACTER: cues, and spoken dialogue."
+                        if is_script
+                        else "Use `##` / `###` subheadings, rich explanatory paragraphs, bullet lists, concrete examples, and a compact Markdown comparison table where appropriate."
+                    )
+                    sec_prompt = (
+                        f"Document Title: {doc_title}\n"
+                        f"User Request: {user_prompt}\n"
+                        f"Write Section {idx} of {total_sec}: **{s_title}**\n"
+                        f"Coverage notes: {s_focus}\n"
+                        f"Target length: ~{s_words} words.\n"
+                        f"{style_note}\n"
+                        "Write ONLY this section body in English/Roman script (no Devanagari, no meta commentary)."
+                    )
+                    sec_txt, sec_model = self._gemini_text(sec_prompt, max_tokens=4096, temperature=0.35, req_id=req_id, cancel_evt=cancel_evt, tag=f"word_s{idx}")
+                    if sec_model == "cancelled":
+                        return "", "cancelled"
+                    used_model = sec_model
+                    chapters.append({"title": s_title, "content": sec_txt})
+
+                deliv = build_docx_file(
+                    doc_title,
+                    subtitle=doc_sub,
+                    chapters=chapters,
+                    filename=doc_fn,
+                    output_dir=out_dir,
+                    launch=want_launch,
+                    is_script=is_script,
+                    target_pages=target_pages,
+                )
+            else:
+                if is_script:
+                    gen_prompt = (
+                        f"Write a complete, engaging, production-ready script for: {user_prompt}\n"
+                        "First line: `TITLE: <Script Title>`\n"
+                        "Second line: `FILENAME: <clean_name.docx>`\n"
+                        "Format strictly with:\n"
+                        "- Scene/segment headings (HOOK, INTRO, SCENE 1 - ..., OUTRO)\n"
+                        "- Visual/SFX directions inside square brackets `[VISUAL: ...]`\n"
+                        "- Speaker cues in UPPERCASE followed by colon (`HOST:`, `NARRATOR:`) with natural, crisp dialogue on the next lines.\n"
+                        "Use clear English/Roman script (no Devanagari)."
+                    )
+                else:
+                    gen_prompt = (
+                        f"Write a well-structured, polished Word document for: {user_prompt}\n"
+                        "First line: `TITLE: <Document Title>`\n"
+                        "Second line: `FILENAME: <clean_name.docx>`\n"
+                        "Use `#` / `##` / `###` headings, detailed paragraphs, bullet lists, a summary/comparison Markdown table where helpful, and a crisp Conclusion.\n"
+                        "Use clear English/Roman script (no Devanagari)."
+                    )
+                raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=6144, temperature=0.35, req_id=req_id, cancel_evt=cancel_evt, tag="word")
+                if used_model == "cancelled":
+                    return "", "cancelled"
+                m_t = re.search(r"(?im)^TITLE:\s*(.+)$", raw_gen)
+                m_fn = re.search(r"(?im)^FILENAME:\s*([^\s`]+)", raw_gen)
+                doc_title = m_t.group(1).strip(" `") if m_t else ("NOVA Script" if is_script else "NOVA Document")
+                doc_fn = m_fn.group(1).strip(" `") if m_fn else doc_title
+                clean_md = re.sub(r"(?im)^(?:TITLE|FILENAME):.*$", "", raw_gen).strip()
+                deliv = build_docx_file(
+                    doc_title,
+                    clean_md,
+                    filename=doc_fn,
+                    output_dir=out_dir,
+                    launch=want_launch,
+                    is_script=is_script,
+                    target_pages=target_pages or 2,
+                )
+
+            open_phrase = "khol diya hai" if deliv.get("launched") else "save kar diya hai"
+            kind_spoken = "script" if is_script else f"{deliv.get('pages_est', 1)}-page document"
+            spoken = f"{kind_spoken} Word mein Desktop par save karke {open_phrase}, Boss."
+            body_md = (
+                f"### Deliverable Ready (Microsoft Word)\n"
+                f"- **Stats:** `{deliv.get('stats_label', '')}`\n"
+                f"- **Saved Path:** `{deliv['file_path']}`\n"
+                + (f"- **Backup:** `{deliv['backup_path']}`\n" if deliv.get("backup_path") else "")
+                + f"- **Local Hygiene Issues:** `{deliv.get('local_issues', 0)}`\n"
+            )
+
+        elif platform_key == "excel":
+            if subtype == "balance_sheet":
+                gen_prompt = (
+                    f"Create a realistic, balanced Balance Sheet dataset for: {user_prompt}\n"
+                    "Return ONLY valid JSON inside ```json ... ``` with schema:\n"
+                    '{"title": "Sample Balance Sheet", "as_of": "As of December 31, 2026", "filename": "Sample_Balance_Sheet.xlsx", '
+                    '"assets": [{"category": "Current Assets", "item": "Cash & Bank", "amount": 250000, "notes": ""}], '
+                    '"liabilities": [{"category": "Current Liabilities", "item": "Accounts Payable", "amount": 100000, "notes": ""}], '
+                    '"equity": [{"category": "Shareholders Equity", "item": "Share Capital", "amount": 150000, "notes": ""}], '
+                    '"summary": "1 concise sentence"}\n'
+                    "IMPORTANT: Include 6-10 realistic asset items, 4-6 liability items, and 2-4 equity items. Use plain numbers (no currency symbols) and make sure sum(assets) == sum(liabilities) + sum(equity) EXACTLY."
+                )
+                raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=4096, req_id=req_id, cancel_evt=cancel_evt, tag="excel_bs")
+                if used_model == "cancelled":
+                    return "", "cancelled"
+                data = self._parse_json_object(raw_gen) or {}
+                assets = list(data.get("assets") or [{"category": "Current Assets", "item": "Cash & Bank", "amount": 300000, "notes": "Operating cash"}, {"category": "Current Assets", "item": "Accounts Receivable", "amount": 150000, "notes": "Trade debtors"}, {"category": "Non-Current Assets", "item": "Equipment", "amount": 550000, "notes": "Net of depreciation"}])
+                liabs = list(data.get("liabilities") or [{"category": "Current Liabilities", "item": "Accounts Payable", "amount": 120000, "notes": "Suppliers"}, {"category": "Non-Current Liabilities", "item": "Bank Loan", "amount": 280000, "notes": "Term loan"}])
+                eq = list(data.get("equity") or [{"category": "Equity", "item": "Owner's Capital", "amount": 450000, "notes": "Paid-in capital"}, {"category": "Equity", "item": "Retained Earnings", "amount": 150000, "notes": "Accumulated profit"}])
+                deliv = build_balance_sheet_xlsx(
+                    str(data.get("title") or "Sample Balance Sheet"),
+                    str(data.get("as_of") or ""),
+                    assets,
+                    liabs,
+                    eq,
+                    filename=str(data.get("filename") or "Balance_Sheet.xlsx"),
+                    output_dir=out_dir,
+                    launch=want_launch,
+                    summary=str(data.get("summary") or ""),
+                )
+            else:
+                gen_prompt = (
+                    f"Generate a realistic, well-structured Excel spreadsheet dataset for: {user_prompt}\n"
+                    "Return ONLY valid JSON inside ```json ... ``` with keys:\n"
+                    '{"title": "...", "filename": "clean_name.xlsx", "headers": ["Col1", ...], "rows": [[...], ...], "summary_formulas": [{"col": 3, "formula": "SUM"}], "currency_cols": [3], "summary": "1 concise sentence"}\n'
+                    "Keep numeric columns as plain numbers (no currency symbols inside numbers) so Excel SUM formulas calculate cleanly. Include 6 to 14 realistic rows."
+                )
+                raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=4096, req_id=req_id, cancel_evt=cancel_evt, tag="excel")
+                if used_model == "cancelled":
+                    return "", "cancelled"
+                data = self._parse_json_object(raw_gen) or {}
+                title = str(data.get("title") or "Spreadsheet")
+                fn = str(data.get("filename") or title)
+                headers = list(data.get("headers") or ["Date", "Category", "Description", "Amount"])
+                rows = list(data.get("rows") or [["2026-12-26", "General", "Sample entry", 500]])
+                formulas = list(data.get("summary_formulas") or [])
+                curr_cols = list(data.get("currency_cols") or [])
+                if not formulas:
+                    for idx, h in enumerate(headers, start=1):
+                        if any(k in str(h).lower() for k in ("amount", "cost", "price", "total", "debit", "credit", "expense", "revenue", "profit", "salary")):
+                            formulas.append({"col": idx, "formula": "SUM"})
+                            if idx not in curr_cols:
+                                curr_cols.append(idx)
+                deliv = build_xlsx_file(
+                    title,
+                    headers,
+                    rows,
+                    summary_formulas=formulas,
+                    currency_cols=curr_cols,
+                    filename=fn,
+                    output_dir=out_dir,
+                    launch=want_launch,
+                    summary=str(data.get("summary") or ""),
+                )
+
+            open_phrase = "khol diya hai" if deliv.get("launched") else "save kar diya hai"
+            spoken_kind = "Balance sheet" if subtype == "balance_sheet" else "Excel sheet"
+            spoken = f"{spoken_kind} Excel mein Desktop par save karke {open_phrase}, Boss."
+            body_md = (
+                f"### Deliverable Ready (Microsoft Excel)\n"
+                f"- **Stats:** `{deliv.get('stats_label', '')}`\n"
+                f"- **Saved Path:** `{deliv['file_path']}`\n"
+                + (f"- **Backup:** `{deliv['backup_path']}`\n" if deliv.get("backup_path") else "")
+            )
+
+        elif platform_key == "tally":
+            gen_prompt = (
+                f"Generate a Tally-compatible accounting voucher/ledger import template for: {user_prompt}\n"
+                "Return ONLY valid JSON inside ```json ... ``` with keys:\n"
+                '{"title": "Tally Entry Template", "filename": "Tally_Entry_Template.xlsx", "headers": ["Date", "Voucher Type", "Ledger Name", "Debit", "Credit", "Narration"], "rows": [["2026-12-26", "Payment", "...", 0, 0, "..."]], "summary": "1 concise sentence"}\n'
+                "Ensure Debit and Credit columns contain plain numbers and include 5 to 8 sample template rows balanced properly."
+            )
+            raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=3072, req_id=req_id, cancel_evt=cancel_evt, tag="tally")
+            if used_model == "cancelled":
+                return "", "cancelled"
+            data = self._parse_json_object(raw_gen) or {}
+            title = str(data.get("title") or "Tally Voucher Template")
+            fn = str(data.get("filename") or "Tally_Entry_Template.xlsx")
+            headers = list(data.get("headers") or ["Date", "Voucher Type", "Ledger Name", "Debit", "Credit", "Narration"])
+            rows = list(data.get("rows") or [["2026-12-26", "Payment", "Office Expenses", 1500, 0, "Sample entry"], ["2026-12-26", "Payment", "Cash", 0, 1500, "Sample entry"]])
+            deliv = build_tally_template(title, headers, rows, filename=fn, output_dir=out_dir, launch=want_launch, summary=str(data.get("summary") or ""))
+            if deliv.get("launched"):
+                tally_status = "Tally open kar diya hai"
+            elif deliv.get("tally_installed"):
+                tally_status = "Tally ready hai aur template Desktop par save kar diya hai"
+            else:
+                tally_status = "Tally install nahi mila, isliye template Desktop par save kar diya hai"
+            spoken = f"{tally_status}, Boss — '{deliv['filename']}' ready hai."
+            body_md = (
+                f"### Deliverable Ready (Tally)\n"
+                f"- **Stats:** `{deliv.get('stats_label', '')}`\n"
+                f"- **Excel Template:** `{deliv['file_path']}`\n"
+                + (f"- **CSV Import Copy:** `{deliv['csv_path']}`\n" if deliv.get("csv_path") else "")
+                + f"- **Tally Installed:** `{bool(deliv.get('tally_installed'))}` | **Launched:** `{bool(deliv.get('launched'))}`\n"
+                + f"- **Safety Note:** Live Tally company ledger writes require explicit confirmation via the Consequences Gate.\n"
+            )
+
+        else:
+            gen_prompt = (
+                f"Create concise clean text notes for Notepad based on: {user_prompt}\n"
+                "First line: `FILENAME: <clean_name.txt>`\n"
+                "Then write clean plain text."
+            )
+            raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=3072, req_id=req_id, cancel_evt=cancel_evt, tag="notepad")
+            if used_model == "cancelled":
+                return "", "cancelled"
+            m_fn = re.search(r"(?im)^FILENAME:\s*([^\s`]+)", raw_gen)
+            fn = m_fn.group(1).strip(" `") if m_fn else "NOVA_Note.txt"
+            clean_txt = re.sub(r"(?im)^FILENAME:.*$", "", raw_gen).strip()
+            deliv = build_code_file(fn, clean_txt, platform_key="notepad", output_dir=out_dir, launch=want_launch)
+            open_phrase = "khol diya hai" if deliv.get("launched") else "save kar diya hai"
+            spoken = f"Notepad file '{deliv['filename']}' Desktop par {open_phrase}, Boss."
+            body_md = f"### Deliverable Ready (Notepad)\n- **Saved Path:** `{deliv['file_path']}`\n"
+
+        if deliv.get("ok"):
+            self._record_tool("platform_executor", "ok", f"{deliv.get('platform_label')}: {deliv.get('filename')}")
+            event_bus.emit("deliverable", deliv)
+        else:
+            self._record_tool("platform_executor", "error", str(deliv.get("error") or deliv.get("message") or ""))
+
+        open_target = deliv.get("project_dir") or deliv.get("file_path") or deliv.get("filename", "file")
+        return (
+            f"{body_md}\n\n"
+            f"SPOKEN: {spoken}\n"
+            f"SUGGESTIONS: Open {Path(open_target).name} | Review this file | Show my files"
+        ), used_model
 
     def _is_code_request(self, text: str) -> bool:
         low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
@@ -3896,6 +4358,7 @@ class AgentRouter:
                 my_req_id, my_cancel_evt = self._begin_request()
                 try:
                     review_kind = self._is_review_or_debug_request(text)
+                    plat_task = self._is_platform_task_request(text) if not explicit_attachments else None
                     if self._is_scroll_errors_request(text) and not self._extract_explicit_local_path(text) and not explicit_attachments:
                         raw_reply, used_model = self._analyze_watched_screen(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
                     elif review_kind is not None:
@@ -3908,6 +4371,8 @@ class AgentRouter:
                         )
                     elif self._is_screen_explain_request(text):
                         raw_reply, used_model = self._explain_screen(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
+                    elif plat_task is not None:
+                        raw_reply, used_model = self._run_platform_task(text, plat_task, req_id=my_req_id, cancel_evt=my_cancel_evt)
                     elif self._is_code_request(text) and not turn_attachments:
                         raw_reply, used_model = self._call_gemini_code(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
                     elif turn_attachments and not self._needs_live_grounding(text):

@@ -171,6 +171,9 @@ class LocalAnalyzeRequest(BaseModel):
     path: str = ""
     language: str = ""
 
+class DeliverablePathRequest(BaseModel):
+    path: str
+
 class NovaRuntime:
 
     def __init__(self) -> None:
@@ -1013,6 +1016,41 @@ async def api_code_save(req: SaveCodeRequest):
 async def api_confirm(req: ConfirmRequest):
     res = get_runtime().execute_confirmation(req.confirm_id, req.approved)
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+@app.get("/api/platforms")
+async def api_platforms():
+    from platform_executor import list_all_platforms_status
+
+    return {"ok": True, "platforms": list_all_platforms_status()}
+
+@app.post("/api/deliverable/open-file")
+async def api_deliverable_open_file(req: DeliverablePathRequest):
+    p = Path(req.path or "").resolve()
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(p))
+        return {"ok": True, "path": str(p)}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+@app.post("/api/deliverable/open-folder")
+async def api_deliverable_open_folder(req: DeliverablePathRequest):
+    p = Path(req.path or "").resolve()
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Path not found")
+    try:
+        if sys.platform == "win32":
+            import subprocess as _sp
+
+            if p.is_file():
+                _sp.Popen(["explorer.exe", f"/select,{p}"])
+            else:
+                os.startfile(str(p))
+        return {"ok": True, "path": str(p)}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 @app.get("/api/autofix/pending")
 async def api_autofix_pending():
