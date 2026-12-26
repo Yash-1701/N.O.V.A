@@ -26,6 +26,13 @@
     btnStop: $('btn-stop'),
     btnShutdown: $('btn-shutdown'),
     btnBriefing: $('btn-briefing'),
+    btnWatchScreen: $('btn-watch-screen'),
+    watchCount: $('watch-count'),
+    btnMiniWatch: $('btn-mini-watch'),
+    btnMiniMode: $('btn-mini-mode'),
+    btnMiniExpand: $('btn-mini-expand'),
+    btnMiniClose: $('btn-mini-close'),
+    orbStage: document.querySelector('.orb-stage'),
     btnDrawerOpen: $('btn-drawer-open'),
     micAutoLabel: $('mic-auto-label'),
     wakeToggle: $('wake-toggle'),
@@ -71,6 +78,9 @@
     pendingConfirmId: null,
     pendingAttachments: [],
     activeUploads: [],
+    miniMode: false,
+    watchActive: false,
+    watchFindings: 0,
     reconnectTimer: null,
   };
 
@@ -340,20 +350,97 @@
       }
       const lang = (match[1] || 'text').toLowerCase();
       const code = match[2].replace(/\s+$/, '');
+      const extMap = {
+        python: 'py', py: 'py', java: 'java', cpp: 'cpp', 'c++': 'cpp', c: 'c',
+        csharp: 'cs', 'c#': 'cs', kotlin: 'kt', javascript: 'js', js: 'js',
+        typescript: 'ts', ts: 'ts', html: 'html', css: 'css', sql: 'sql',
+        json: 'json', bash: 'sh', sh: 'sh', powershell: 'ps1', go: 'go', rust: 'rs',
+      };
+      const sugExt = extMap[lang] || (lang.replace(/[^a-z0-9]/g, '') || 'txt');
       const card = document.createElement('div');
       card.className = 'msg-code-card';
       const head = document.createElement('div');
       head.className = 'msg-code-head';
       const label = document.createElement('span');
+      label.className = 'msg-code-lang';
       label.textContent = lang.toUpperCase();
+
+      const actions = document.createElement('div');
+      actions.className = 'msg-code-actions';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-ghost btn-sm';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', async () => {
+        let ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(code);
+            ok = true;
+          } else {
+            ok = legacyCopy(code);
+          }
+        } catch {
+          ok = legacyCopy(code);
+        }
+        copyBtn.textContent = ok ? 'Copied!' : 'Copy failed';
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 2000);
+      });
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'btn btn-ghost btn-sm';
+      saveBtn.textContent = 'Save';
+      saveBtn.addEventListener('click', async () => {
+        const defaultName = `generated_code/snippet_${Date.now()}.${sugExt}`;
+        try {
+          const resp = await fetch('/api/code/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: defaultName, content: code }),
+          });
+          const data = await resp.json();
+          if (resp.ok && data.ok) {
+            saveBtn.textContent = 'Saved!';
+            appendLog({ level: 'INFO', source: 'code', message: `Saved snippet to ${data.path}` });
+          } else {
+            saveBtn.textContent = 'Failed';
+            appendLog({ level: 'ERROR', source: 'code', message: `Save failed: ${data.error || 'unknown'}` });
+          }
+        } catch (err) {
+          saveBtn.textContent = 'Failed';
+          appendLog({ level: 'ERROR', source: 'code', message: String(err) });
+        }
+        setTimeout(() => { saveBtn.textContent = 'Save'; }, 2200);
+      });
+
+      const saveAsBtn = document.createElement('button');
+      saveAsBtn.type = 'button';
+      saveAsBtn.className = 'btn btn-ghost btn-sm';
+      saveAsBtn.textContent = 'Save As';
+      saveAsBtn.title = 'Download snippet to any location';
+      saveAsBtn.addEventListener('click', () => {
+        const suggested = `nova_fixed.${sugExt}`;
+        const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = suggested;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
       openBtn.className = 'btn btn-ghost btn-sm';
-      openBtn.textContent = 'Open in Drawer';
+      openBtn.textContent = 'Drawer';
       openBtn.addEventListener('click', () => {
         const art = addArtifact({
           id: `local_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
-          title: `snippet.${lang === 'python' ? 'py' : lang}`,
+          title: `snippet.${sugExt}`,
           language: lang,
           code,
           file_path: '',
@@ -362,7 +449,9 @@
         selectArtifact(art.id);
         openDrawer();
       });
-      head.append(label, openBtn);
+
+      actions.append(copyBtn, saveBtn, saveAsBtn, openBtn);
+      head.append(label, actions);
       const pre = document.createElement('pre');
       const codeEl = document.createElement('code');
       highlightInto(codeEl, code, lang);
@@ -437,8 +526,13 @@
       if (hMatch) {
         const tag = hMatch[1].length === 1 ? 'h3' : 'h4';
         const heading = document.createElement(tag);
+        const hText = hMatch[2];
+        const hLow = hText.toLowerCase();
         heading.className = 'msg-heading';
-        appendInlineFormatted(heading, hMatch[2]);
+        if (hLow.includes('issues found')) heading.classList.add('msg-heading-issues');
+        else if (hLow.includes('corrected output')) heading.classList.add('msg-heading-corrected');
+        else if (hLow.includes('applied file')) heading.classList.add('msg-heading-applied');
+        appendInlineFormatted(heading, hText);
         container.appendChild(heading);
         i += 1;
         continue;
@@ -508,8 +602,20 @@
       row.className = 'tool-row';
       toolList.forEach((t) => {
         const chip = document.createElement('span');
-        chip.className = `tool-chip ${t.status || ''}`;
-        chip.textContent = `${t.name}: ${t.status}`;
+        const tName = String(t.name || '');
+        if (tName === '[LOCAL]') {
+          chip.className = 'tool-chip badge-local';
+          chip.textContent = '[LOCAL]';
+        } else if (tName === '[LOCAL -> GEMINI]') {
+          chip.className = 'tool-chip badge-hybrid';
+          chip.textContent = '[LOCAL -> GEMINI]';
+        } else if (tName === '[LOCAL ONLY - NO API]') {
+          chip.className = 'tool-chip badge-local-only';
+          chip.textContent = '[LOCAL ONLY - NO API]';
+        } else {
+          chip.className = `tool-chip ${t.status || ''}`;
+          chip.textContent = `${tName}: ${t.status}`;
+        }
         chip.title = t.summary || '';
         row.appendChild(chip);
       });
@@ -934,6 +1040,110 @@
     }
   });
 
+  function applyWatchStatus(st) {
+    if (!st) return;
+    state.watchActive = Boolean(st.active);
+    state.watchFindings = Number(st.findings_count || 0);
+    if (els.btnWatchScreen) {
+      els.btnWatchScreen.classList.toggle('active', state.watchActive);
+      els.btnWatchScreen.setAttribute('aria-pressed', state.watchActive ? 'true' : 'false');
+    }
+    if (els.watchCount) {
+      els.watchCount.textContent = String(state.watchFindings);
+    }
+    if (els.btnMiniWatch) {
+      els.btnMiniWatch.classList.toggle('active', state.watchActive);
+      els.btnMiniWatch.textContent = String(state.watchFindings);
+      els.btnMiniWatch.title = state.watchActive
+        ? `Watching (${st.frame_count || 0} frames, ${state.watchFindings} findings) — click to stop`
+        : 'Click to start Watch Screen';
+    }
+  }
+
+  function toggleWatchScreen() {
+    const next = !state.watchActive;
+    if (!sendWs({ type: 'watch_toggle', enabled: next })) {
+      fetch('/api/watch/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      })
+        .then((r) => r.json())
+        .then(applyWatchStatus)
+        .catch((e) => appendLog({ level: 'ERROR', source: 'watch', message: String(e) }));
+    }
+  }
+
+  if (els.btnWatchScreen) {
+    els.btnWatchScreen.addEventListener('click', toggleWatchScreen);
+  }
+  if (els.btnMiniWatch) {
+    els.btnMiniWatch.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      toggleWatchScreen();
+    });
+  }
+
+  function applyMiniMode(enabled) {
+    state.miniMode = Boolean(enabled);
+    els.body.classList.toggle('mini-mode', state.miniMode);
+  }
+
+  function requestMiniMode(enabled) {
+    applyMiniMode(enabled);
+    if (!sendWs({ type: 'mini_mode', enabled: Boolean(enabled) })) {
+      fetch('/api/window/mini-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      }).catch((e) => appendLog({ level: 'ERROR', source: 'ui', message: String(e) }));
+    }
+  }
+
+  if (els.btnMiniMode) {
+    els.btnMiniMode.addEventListener('click', () => requestMiniMode(!state.miniMode));
+  }
+  if (els.btnMiniExpand) {
+    els.btnMiniExpand.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      requestMiniMode(false);
+    });
+  }
+  if (els.btnMiniClose) {
+    els.btnMiniClose.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (!sendWs({ type: 'shutdown' })) {
+        fetch('/api/shutdown', { method: 'POST' }).catch(() => {});
+      }
+    });
+  }
+
+  if (els.orbStage) {
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+    els.orbStage.addEventListener('pointerdown', (ev) => {
+      if (!state.miniMode) return;
+      if (ev.target.closest('.mini-btn')) return;
+      dragging = true;
+      lastX = ev.screenX;
+      lastY = ev.screenY;
+      els.orbStage.setPointerCapture(ev.pointerId);
+    });
+    els.orbStage.addEventListener('pointermove', (ev) => {
+      if (!dragging || !state.miniMode) return;
+      const dx = Math.round(ev.screenX - lastX);
+      const dy = Math.round(ev.screenY - lastY);
+      if (dx === 0 && dy === 0) return;
+      lastX = ev.screenX;
+      lastY = ev.screenY;
+      sendWs({ type: 'move_window', dx, dy });
+    });
+    const endDrag = () => { dragging = false; };
+    els.orbStage.addEventListener('pointerup', endDrag);
+    els.orbStage.addEventListener('pointercancel', endDrag);
+  }
+
   els.btnBriefing.addEventListener('click', () => sendChat('Give me my tactical flash briefing.'));
 
   els.btnShutdown.addEventListener('click', () => {
@@ -975,6 +1185,17 @@
           openConfirm(ev.pending_confirmations[0]);
         }
         renderActiveContext(ev.active_uploads || []);
+        applyMiniMode(Boolean(ev.mini_mode));
+        applyWatchStatus(ev.watch);
+        break;
+      case 'watch_status':
+        applyWatchStatus(ev);
+        break;
+      case 'watch_alert':
+        appendLog({ level: 'WARNING', source: 'watch', message: ev.message || 'New issue spotted on screen.' });
+        break;
+      case 'mini_mode':
+        applyMiniMode(Boolean(ev.enabled));
         break;
       case 'active_uploads':
         renderActiveContext(ev.uploads || []);

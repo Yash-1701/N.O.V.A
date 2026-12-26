@@ -63,6 +63,7 @@ from nova_events import event_bus
 from nova_store import nova_store
 from notification_utils import show_toast
 from pc_controller import pc_controller
+from screen_doc_helper import screen_watcher
 from smart_home_controller import smart_home_controller
 from sound_utils import play_chime
 from timer_reminder_engine import reminder_engine
@@ -72,7 +73,11 @@ UI_DIR = BASE_DIR / "ui"
 UPLOADS_DIR = BASE_DIR / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-ALLOWED_UPLOAD_EXTS = {".pdf", ".docx", ".doc", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".csv"}
+ALLOWED_UPLOAD_EXTS = {
+    ".pdf", ".docx", ".doc", ".png", ".jpg", ".jpeg", ".webp", ".txt", ".csv", ".md",
+    ".py", ".java", ".kt", ".cpp", ".cc", ".c", ".h", ".cs", ".js", ".ts", ".jsx", ".tsx",
+    ".html", ".htm", ".css", ".sql", ".json", ".ps1", ".sh",
+}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 _UPLOAD_MIME_FALLBACKS = {
     ".pdf": "application/pdf",
@@ -83,7 +88,27 @@ _UPLOAD_MIME_FALLBACKS = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".txt": "text/plain",
+    ".md": "text/markdown",
     ".csv": "text/csv",
+    ".py": "text/plain",
+    ".java": "text/plain",
+    ".kt": "text/plain",
+    ".cpp": "text/plain",
+    ".cc": "text/plain",
+    ".c": "text/plain",
+    ".h": "text/plain",
+    ".cs": "text/plain",
+    ".js": "text/plain",
+    ".ts": "text/plain",
+    ".jsx": "text/plain",
+    ".tsx": "text/plain",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".sql": "text/plain",
+    ".json": "application/json",
+    ".ps1": "text/plain",
+    ".sh": "text/plain",
 }
 
 def _sanitize_upload_filename(raw_name: str) -> str:
@@ -125,6 +150,26 @@ class ConfirmRequest(BaseModel):
 class SmartHomeRequest(BaseModel):
     command: str
 
+class MiniModeRequest(BaseModel):
+    enabled: bool
+
+class WindowMoveRequest(BaseModel):
+    dx: int
+    dy: int
+
+class WatchToggleRequest(BaseModel):
+    enabled: bool
+    live_alerts: Optional[bool] = None
+
+class WatchLiveAlertsRequest(BaseModel):
+    enabled: bool
+
+class LocalAnalyzeRequest(BaseModel):
+    target_type: str = "code"
+    content: str = ""
+    path: str = ""
+    language: str = ""
+
 class NovaRuntime:
 
     def __init__(self) -> None:
@@ -157,11 +202,113 @@ class NovaRuntime:
         self._started = False
         self._greeting_lock = threading.Lock()
         self._greeting_sent = False
+        self._win_lock = threading.Lock()
+        self._mini_mode: bool = False
+        self._saved_geom: Tuple[int, int, int, int] = (100, 80, 1280, 820)
+        self._saved_style: Optional[int] = None
 
         self._default_wake: bool = True
 
+        self.agent.bind_window_controls(self.set_mini_mode, lambda: self._mini_mode)
+        screen_watcher.bind(
+            is_mini_mode_fn=lambda: self._mini_mode,
+            on_new_frame_cb=self.agent.run_live_watch_alert_check,
+        )
         reminder_engine.set_speech_callback(lambda msg: self.audio.speak(msg, save=False))
         event_bus.subscribe(self._on_bus_event)
+
+    def _get_win_hwnd(self) -> int:
+        if sys.platform != "win32":
+            return 0
+        try:
+            import ctypes
+
+            return int(ctypes.windll.user32.FindWindowW(None, "N.O.V.A. — Tactical Desktop AI") or 0)
+        except Exception:
+            return 0
+
+    def set_mini_mode(self, enabled: bool) -> Dict[str, Any]:
+        want = bool(enabled)
+        with self._win_lock:
+            self._mini_mode = want
+            hwnd = self._get_win_hwnd()
+            if sys.platform == "win32" and hwnd:
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    user32 = ctypes.windll.user32
+                    GWL_STYLE = -16
+                    WS_CAPTION = 0x00C00000
+                    WS_THICKFRAME = 0x00040000
+                    WS_MINIMIZEBOX = 0x00020000
+                    WS_MAXIMIZEBOX = 0x00010000
+                    WS_SYSMENU = 0x00080000
+                    HWND_TOPMOST = -1
+                    HWND_NOTOPMOST = -2
+                    SWP_FRAMECHANGED = 0x0020
+                    SWP_SHOWWINDOW = 0x0040
+                    SPI_GETWORKAREA = 0x0030
+
+                    if want:
+                        rect = wintypes.RECT()
+                        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                            w_cur = max(600, rect.right - rect.left)
+                            h_cur = max(400, rect.bottom - rect.top)
+                            self._saved_geom = (rect.left, rect.top, w_cur, h_cur)
+                        cur_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+                        if self._saved_style is None:
+                            self._saved_style = cur_style
+                        new_style = cur_style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+                        user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+
+                        wa = wintypes.RECT()
+                        user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0)
+                        mini_sz = 152
+                        tx = max(wa.left + 12, wa.right - mini_sz - 24)
+                        ty = max(wa.top + 12, wa.bottom - mini_sz - 24)
+                        user32.SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, mini_sz, mini_sz, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+                    else:
+                        if self._saved_style is not None:
+                            user32.SetWindowLongW(hwnd, GWL_STYLE, self._saved_style)
+                            self._saved_style = None
+                        sx, sy, sw, sh = self._saved_geom
+                        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, sx, sy, sw, sh, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+                except Exception as exc:
+                    event_bus.log("WARNING", "nova_server", f"Win32 mini_mode toggle failed: {exc}")
+
+            win = self._webview_window
+            if win is not None:
+                try:
+                    win.on_top = want
+                except Exception:
+                    pass
+
+        event_bus.emit("mini_mode", {"enabled": want})
+        msg = "Switched to Mini Orb Mode, Boss." if want else "Expanded back to full HUD, Boss."
+        return {"ok": True, "mini_mode": want, "message": msg}
+
+    def move_window_delta(self, dx: int, dy: int) -> Dict[str, Any]:
+        if sys.platform != "win32":
+            return {"ok": False}
+        hwnd = self._get_win_hwnd()
+        if not hwnd:
+            return {"ok": False}
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                SWP_NOSIZE = 0x0001
+                SWP_NOZORDER = 0x0004
+                SWP_NOACTIVATE = 0x0010
+                user32.SetWindowPos(hwnd, 0, rect.left + int(dx), rect.top + int(dy), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                return {"ok": True}
+        except Exception:
+            pass
+        return {"ok": False}
 
     def maybe_send_startup_greeting(self, speak: bool = True) -> Optional[Dict[str, Any]]:
         with self._greeting_lock:
@@ -468,6 +615,11 @@ class NovaRuntime:
                 pass
 
         try:
+            screen_watcher.shutdown()
+        except Exception as exc:
+            print(f"[SHUTDOWN] screen watcher stop error: {exc}")
+
+        try:
             music_engine.shutdown()
         except Exception as exc:
             print(f"[SHUTDOWN] music engine stop error: {exc}")
@@ -728,6 +880,40 @@ async def api_confirm(req: ConfirmRequest):
     res = get_runtime().execute_confirmation(req.confirm_id, req.approved)
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
+@app.post("/api/analyze/local")
+async def api_analyze_local(req: LocalAnalyzeRequest):
+    from local_analyzer import run_local_checks
+
+    target = req.path.strip() if req.path.strip() else req.content
+    report = run_local_checks(req.target_type, target, language=req.language.strip() or None)
+    return {"ok": True, "report": report.to_dict()}
+
+@app.get("/api/watch/status")
+async def api_watch_status():
+    return {"ok": True, **screen_watcher.get_status()}
+
+@app.post("/api/watch/toggle")
+async def api_watch_toggle(req: WatchToggleRequest):
+    if req.enabled:
+        return screen_watcher.start(live_alerts=req.live_alerts)
+    return screen_watcher.stop()
+
+@app.post("/api/watch/live-alerts")
+async def api_watch_live_alerts(req: WatchLiveAlertsRequest):
+    return screen_watcher.set_live_alerts(req.enabled)
+
+@app.post("/api/watch/clear-findings")
+async def api_watch_clear_findings():
+    return screen_watcher.clear_findings()
+
+@app.post("/api/window/mini-mode")
+async def api_window_mini_mode(req: MiniModeRequest):
+    return get_runtime().set_mini_mode(req.enabled)
+
+@app.post("/api/window/move")
+async def api_window_move(req: WindowMoveRequest):
+    return get_runtime().move_window_delta(req.dx, req.dy)
+
 @app.post("/api/shutdown")
 async def api_shutdown():
     get_runtime().request_shutdown()
@@ -748,6 +934,8 @@ async def websocket_endpoint(ws: WebSocket):
         snap["status"] = rt.build_status_snapshot()
         snap["microphones"] = rt.audio.list_microphones()
         snap["active_uploads"] = rt.agent.get_active_uploads_meta()
+        snap["mini_mode"] = bool(rt._mini_mode)
+        snap["watch"] = screen_watcher.get_status()
         if not await _safe_ws_send_text(ws, json.dumps(snap, default=str)):
             return
 
@@ -788,6 +976,17 @@ async def websocket_endpoint(ws: WebSocket):
                 speak_pref = bool(msg.get("speak", True))
                 rt.audio.set_speech_enabled(speak_pref)
                 rt.maybe_send_startup_greeting(speak=speak_pref)
+            elif mtype == "mini_mode":
+                rt.set_mini_mode(bool(msg.get("enabled", False)))
+            elif mtype == "move_window":
+                rt.move_window_delta(int(msg.get("dx", 0)), int(msg.get("dy", 0)))
+            elif mtype == "watch_toggle":
+                if bool(msg.get("enabled", False)):
+                    screen_watcher.start(live_alerts=msg.get("live_alerts"))
+                else:
+                    screen_watcher.stop()
+            elif mtype == "watch_live_alerts":
+                screen_watcher.set_live_alerts(bool(msg.get("enabled", False)))
             elif mtype == "ping":
                 if not await _safe_ws_send_text(ws, json.dumps({"type": "pong"})):
                     break
@@ -861,7 +1060,7 @@ def launch_hud(host: str = "127.0.0.1", port: int = 0, browser_only: bool = Fals
                 url=url,
                 width=1280,
                 height=820,
-                min_size=(940, 620),
+                min_size=(140, 140),
                 background_color="#070b12",
             )
             rt._webview_window = window

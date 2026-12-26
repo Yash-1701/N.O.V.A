@@ -29,6 +29,8 @@ from flash_briefing import (
     load_schedule,
 )
 from home_controller import home_controller
+from local_analyzer import LocalReport, run_local_checks, should_escalate_to_gemini
+from local_checks import run_all_local, should_return_local_only
 from interactive_skills import skill_router
 from media_controller import media_controller
 from media_router import open_media as route_open_media
@@ -45,6 +47,14 @@ from nova_store import (
     parse_trigger_datetime,
 )
 from pc_controller import COMMON_SITES, pc_controller
+from screen_doc_helper import (
+    apply_review_changes,
+    capture_review_source,
+    capture_screen_png,
+    find_in_document,
+    jump_to_page,
+    screen_watcher,
+)
 from smart_home_controller import smart_home_controller
 from timer_reminder_engine import reminder_engine
 from wake_listener import (
@@ -61,18 +71,35 @@ BASE_DIR = Path(__file__).resolve().parent
 _env_sandbox = os.getenv("NOVA_SANDBOX_DIR", "").strip()
 SANDBOX_DIR = Path(_env_sandbox).resolve() if _env_sandbox else (BASE_DIR / "sandbox").resolve()
 SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+GENERATED_CODE_DIR = (BASE_DIR / "generated_code").resolve()
+GENERATED_CODE_DIR.mkdir(parents=True, exist_ok=True)
 
-ALLOWED_ROOTS = [BASE_DIR.resolve(), SANDBOX_DIR]
+ALLOWED_ROOTS = [BASE_DIR.resolve(), SANDBOX_DIR, GENERATED_CODE_DIR]
 
 PROTECTED_FILES = {".env", ".gitignore", "nova_memory.db", "nova_reminders.db"}
 
 EXT_TO_LANG = {
     ".py": "python",
     ".pyw": "python",
+    ".java": "java",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".c": "c",
+    ".h": "c",
+    ".hpp": "cpp",
+    ".cs": "csharp",
+    ".kt": "kotlin",
+    ".go": "go",
+    ".rs": "rust",
+    ".php": "php",
+    ".rb": "ruby",
     ".js": "javascript",
     ".mjs": "javascript",
+    ".jsx": "jsx",
     ".ts": "typescript",
+    ".tsx": "tsx",
     ".html": "html",
+    ".htm": "html",
     ".css": "css",
     ".json": "json",
     ".md": "markdown",
@@ -84,6 +111,93 @@ EXT_TO_LANG = {
     ".yml": "yaml",
     ".txt": "text",
 }
+
+CODE_SYSTEM_INSTRUCTION = """You are Nova in dedicated Code Generation Mode. Always refer to yourself as "Nova" (never "N.O.V.A.").
+
+RULES:
+- Output clean, complete, runnable, well-commented code in the requested programming language inside a fenced Markdown code block (```<language> ... ```).
+- Never truncate code or replace implementations with TODO placeholders.
+- Provide a brief 1-2 line explanation outside the code block (and a single short run/usage command when helpful).
+- Match the user's language (English or Roman Hinglish) for prose/explanation; NEVER write Devanagari Unicode script.
+- When generating HTML+CSS (or HTML+CSS+JS) for a single-file save request (like login.html), bundle all CSS/JS cleanly inside one self-contained ```html``` block so saving creates a complete working page.
+
+MANDATORY STRUCTURED OUTPUT TAIL:
+Always end every response with these exact two lines:
+`SPOKEN: <1 short natural sentence summarizing what code is ready, zero code/brackets/semicolons>`
+`SUGGESTIONS: <2 to 3 short follow-up prompts separated by | >`
+"""
+
+DEBUG_SYSTEM_INSTRUCTION = """You are Nova in Deep Code Debugging & Review Mode. Always refer to yourself as "Nova" (never "N.O.V.A.").
+
+FORMAT YOUR RESPONSE WITH THESE EXACT MARKDOWN SECTIONS:
+### Issues Found
+- List every bug, syntax error, logic flaw, edge case, or security/performance issue with exact line/symbol and root cause.
+
+### Corrected Output
+```<language>
+<complete fixed, runnable code with zero truncation or placeholders>
+```
+
+### Change Summary
+- 1 to 3 concise bullets summarizing what changed.
+
+RULES:
+- Match the user's language (English or Roman Hinglish) for prose; NEVER write Devanagari Unicode script.
+- Never omit or truncate the corrected code block.
+
+MANDATORY STRUCTURED OUTPUT TAIL:
+`SPOKEN: <1 crisp sentence summarizing bug count and that the fixed code is ready in HUD>`
+`SUGGESTIONS: Apply these changes | Explain the main bug | Save fixed version`
+"""
+
+DOC_AUDIT_SYSTEM_INSTRUCTION = """You are Nova in Document Review & Grammar Audit Mode. Always refer to yourself as "Nova" (never "N.O.V.A.").
+
+FORMAT YOUR RESPONSE WITH THESE EXACT MARKDOWN SECTIONS:
+### Issues Found
+- Quote each problematic line/phrase and explain why it is wrong (grammar, spelling, punctuation, clarity, tone, consistency, formatting, or factual issue).
+
+### Corrected Output
+<provide the complete, clean corrected document text preserving paragraph structure; DO NOT wrap ordinary prose in code fences>
+
+### Change Summary
+- 1 to 3 concise bullets summarizing the edits.
+
+RULES:
+- Match the user's language (English or Roman Hinglish) for explanations; preserve the document's own language in Corrected Output; NEVER write Devanagari Unicode script.
+
+MANDATORY STRUCTURED OUTPUT TAIL:
+`SPOKEN: <1 crisp sentence summarizing issue count and that the corrected document is ready in HUD>`
+`SUGGESTIONS: Apply these changes | Update this docx | Repeat that`
+"""
+
+SCROLL_WATCH_SYSTEM_INSTRUCTION = """You are Nova analyzing a continuously scrolled screen capture (vertical stitched strip + recent frames) of code, IDE, browser, PDF, or Word document. Always refer to yourself as "Nova" (never "N.O.V.A.").
+
+FORMAT YOUR RESPONSE WITH THESE EXACT MARKDOWN SECTIONS:
+### Confirmed Errors / Bugs
+- List each concrete bug, syntax error, crash risk, or broken logic with approximate visible line/block and why it fails. If none are visible, write `- None confirmed in the visible frames.`
+
+### Better Alternatives / Refactors
+- Suggest concrete improvements (performance, edge cases, readability, security, cleaner idioms/APIs).
+
+### Doc / Grammar Issues
+- If the frames contain prose/PDF/Word/slides, list grammar, spelling, punctuation, or clarity errors. If pure code, write `- N/A (code view).`
+
+RULES:
+- Match the user's language (English or Roman Hinglish) for prose; NEVER write Devanagari Unicode script.
+- Do NOT dump massive full-file rewrites unless tiny and directly relevant.
+
+MANDATORY STRUCTURED OUTPUT TAIL:
+`SPOKEN: <1 crisp sentence with error count + top 1-2 takeaways, zero code/brackets>`
+`SUGGESTIONS: Stop watching | Fix errors in this file | Enable live alerts`
+"""
+
+_CODE_EXTS = {
+    ".py", ".pyw", ".java", ".kt", ".cpp", ".cc", ".c", ".h", ".hpp",
+    ".cs", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".html", ".htm",
+    ".css", ".sql", ".json", ".ps1", ".sh", ".bat", ".go", ".rs", ".php", ".rb",
+}
+
+_DOC_EXTS = {".docx", ".doc", ".pdf", ".txt", ".md", ".csv"}
 
 _env_model = os.getenv("GEMINI_MODEL", "").strip()
 DEFAULT_MODEL_CHAIN = [
@@ -317,8 +431,811 @@ class AgentRouter:
         self._request_id: int = 0
         self._cancel_event = threading.Event()
         self._active_llm_count: int = 0
+        self._window_mode_cb: Optional[Callable[[bool], Dict[str, Any]]] = None
+        self._is_mini_mode_fn: Optional[Callable[[], bool]] = None
+        self._last_review_state: Optional[Dict[str, Any]] = None
+        self._live_watch_lock = threading.Lock()
         self._tools = self._build_tools()
         self._init_client()
+
+    def bind_window_controls(
+        self,
+        set_mini_cb: Optional[Callable[[bool], Dict[str, Any]]],
+        is_mini_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self._window_mode_cb = set_mini_cb
+        self._is_mini_mode_fn = is_mini_fn
+
+    def _is_watch_control_request(self, text: str) -> Optional[str]:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if low in ("watch my screen", "screen dekhte raho", "start watching", "start screen watch", "watch screen", "monitor my screen", "screen watch chalu karo"):
+            return "start"
+        if low in ("stop watching", "stop screen watch", "screen watch band karo", "watch band karo", "stop monitoring screen"):
+            return "stop"
+        if low in ("enable live alerts", "live alerts on", "turn on live alerts"):
+            return "live_on"
+        if low in ("disable live alerts", "live alerts off", "turn off live alerts"):
+            return "live_off"
+        return None
+
+    def _is_scroll_errors_request(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if not low:
+            return False
+        pats = (
+            r"\berrors?\s+batao\b",
+            r"\bbugs?\s+batao\b",
+            r"\bwhat\s+can\s+be\s+improved\b",
+            r"\bsuggest\s+something\s+better\b",
+            r"\bkya\s+improve\s+kar\b",
+            r"\b(?:find|check|show)\s+(?:errors?|bugs?)\s+(?:on\s+screen|while\s+scrolling|here)\b",
+            r"\bany\s+(?:bugs?|errors?|issues?)\s+(?:here|on\s+screen)\b",
+            r"\breview\s+what\s+i\s+scrolled\b",
+        )
+        return any(re.search(p, low) for p in pats)
+
+    def _parse_findings_from_markdown(self, md_text: str) -> List[Dict[str, str]]:
+        items: List[Dict[str, str]] = []
+        for heading, kind in (
+            ("Confirmed Errors / Bugs", "bug"),
+            ("Doc / Grammar Issues", "grammar"),
+        ):
+            sec = self._extract_section(md_text, heading)
+            if not sec:
+                continue
+            for ln in sec.splitlines():
+                m = re.match(r"^\s*(?:[-*•]|\d+\.)\s+(.+)$", ln)
+                if not m:
+                    continue
+                val = m.group(1).strip()
+                low = val.lower()
+                if low.startswith(("none confirmed", "n/a", "no errors", "no grammar")):
+                    continue
+                items.append({"kind": kind, "text": val})
+        return items
+
+    def _analyze_watched_screen(
+        self,
+        user_prompt: str,
+        *,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+        contents: List[Any] = []
+        frame_count = 0
+        titles: List[str] = []
+
+        st = screen_watcher.get_status()
+        if st["frame_count"] >= 2:
+            strip = screen_watcher.build_stitched_strip(max_frames=6)
+            if strip.get("ok") and strip.get("png_bytes"):
+                contents.append(types.Part.from_bytes(data=strip["png_bytes"], mime_type="image/png"))
+                frame_count = int(strip.get("frame_count") or 0)
+                titles = list(strip.get("titles") or [])
+            recent = screen_watcher.get_recent_frames(max_key_frames=1)
+            if recent:
+                contents.append(types.Part.from_bytes(data=recent[-1]["png_bytes"], mime_type="image/png"))
+        elif st["frame_count"] == 1:
+            recent = screen_watcher.get_recent_frames(max_key_frames=1)
+            contents.append(types.Part.from_bytes(data=recent[0]["png_bytes"], mime_type="image/png"))
+            frame_count = 1
+            if recent[0].get("window_title"):
+                titles = [str(recent[0]["window_title"])]
+        else:
+            is_mini = bool(self._is_mini_mode_fn()) if self._is_mini_mode_fn else False
+            cap = capture_screen_png(is_mini_mode=is_mini)
+            if not cap.get("ok"):
+                raise RuntimeError(str(cap.get("message") or cap.get("error") or "Screen capture failed."))
+            contents.append(types.Part.from_bytes(data=cap["png_bytes"], mime_type="image/png"))
+            frame_count = 1
+            if cap.get("window_title"):
+                titles = [str(cap["window_title"])]
+
+        lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        ctx_desc = ", ".join(titles) if titles else "active scrolled window"
+        contents.append(
+            f"Analyzed {frame_count} captured frame(s) from: {ctx_desc}.\n"
+            f"User request: {user_prompt}"
+        )
+        full_sys = (
+            f"{SCROLL_WATCH_SYSTEM_INSTRUCTION}\n\n"
+            f"CURRENT CONTEXT:\n"
+            f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Frames Included: {frame_count}\n"
+        )
+        self._record_tool("screen_watch_review", "ok", f"{frame_count} frame(s): {ctx_desc[:80]}")
+
+        ocr_frames = [f["png_bytes"] for f in screen_watcher.get_recent_frames(max_key_frames=3) if f.get("png_bytes")]
+        local_all_ocr = run_all_local("screen_ocr", ocr_frames)
+        local_ocr = local_all_ocr.report
+        self._record_tool("local_ocr", "ok", f"{len(local_ocr.issues)} token(s), ocr={local_ocr.ocr_available}")
+        local_only_watch, watch_local_reason = should_return_local_only(user_prompt, local_all_ocr, is_multi_frame=(frame_count >= 2))
+        escalate, gate_reason = should_escalate_to_gemini(user_prompt, local_ocr, is_multi_frame=(frame_count >= 2))
+        if (local_only_watch or not escalate) and local_ocr.ocr_available:
+            badge = "[LOCAL]" if local_ocr.has_fatal_or_lint_errors else "[LOCAL ONLY - NO API]"
+            self._record_tool(badge, "ok", watch_local_reason if local_only_watch else gate_reason)
+            count = len(local_ocr.issues)
+            spoken = (
+                f"Local OCR found {count} error token(s) on screen — list is in HUD."
+                if count
+                else "Local OCR found no obvious error tokens on screen, Boss."
+            )
+            body = (
+                f"### Issues Found\n{local_ocr.summary_markdown()}\n\n"
+                f"### Change Summary\n- Checked locally via {', '.join(local_ocr.tools_run)} with zero Gemini API calls.\n\n"
+                f"SPOKEN: {spoken}\n"
+                f"SUGGESTIONS: Errors batao | Suggest something better | Stop watching"
+            )
+            return body, "local_only"
+
+        ocr_ctx = ""
+        if local_ocr.extracted_text or local_ocr.issues:
+            ocr_ctx = (
+                f"\n\nLOCAL OCR PRE-CHECK ({', '.join(local_ocr.tools_run)}):\n"
+                f"{local_ocr.summary_markdown()}\n"
+                + (f"Extracted lines:\n{local_ocr.extracted_text[:2000]}\n" if local_ocr.extracted_text else "")
+            )
+        contents.append(f"Escalation reason: {gate_reason}{ocr_ctx}")
+
+        errors: List[str] = []
+        raw_text = ""
+        used_model = ""
+        for model_name in MODEL_CHAIN:
+            if self._is_request_stale(req_id, cancel_evt):
+                return "", "cancelled"
+            if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                continue
+            try:
+                resp = self.client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=full_sys,
+                        temperature=0.2,
+                        max_output_tokens=4096,
+                    ),
+                )
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
+                txt = (resp.text or "").strip()
+                if txt:
+                    raw_text = txt
+                    used_model = f"{model_name}+watch"
+                    break
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{model_name} -> {err_str}")
+                event_bus.log("WARNING", "agent_router", f"Scroll watch review via {model_name} failed", exc)
+                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
+                    self._model_cooldowns[model_name] = time.time() + 60.0
+                continue
+        if not raw_text:
+            raise RuntimeError("All Gemini models failed for screen watch review: " + " | ".join(errors))
+
+        clean_body, _, _ = extract_structured_tail(raw_text)
+        findings = self._parse_findings_from_markdown(clean_body)
+        if findings:
+            screen_watcher.record_findings(findings)
+        self._record_tool("[LOCAL -> GEMINI]", "ok", f"ocr={local_ocr.ocr_available}, {frame_count} frame(s)")
+        return raw_text, used_model
+
+    def run_live_watch_alert_check(self, frame_info: Dict[str, Any]) -> None:
+        if self.client is None or not screen_watcher.can_emit_live_alert():
+            return
+        if not self._live_watch_lock.acquire(blocking=False):
+            return
+        try:
+            png_bytes = frame_info.get("png_bytes")
+            if not png_bytes:
+                return
+            w_title = str(frame_info.get("window_title") or "active window")
+            screen_watcher.mark_live_alert_sent()
+            prompt = (
+                "Inspect this screenshot briefly. If there is a REAL, definite bug, syntax error, crash risk, or major typo, "
+                "reply with at most 2 short bullet lines starting with `- `. If nothing clearly broken is visible, reply `OK`."
+            )
+            part = types.Part.from_bytes(data=png_bytes, mime_type="image/png")
+            for model_name in MODEL_CHAIN:
+                if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                    continue
+                try:
+                    resp = self.client.models.generate_content(
+                        model=model_name,
+                        contents=[part, prompt],
+                        config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=200),
+                    )
+                    txt = (resp.text or "").strip()
+                    if not txt or txt.upper() == "OK" or txt.upper().startswith("OK."):
+                        return
+                    items = [
+                        {"kind": "bug", "text": re.sub(r"^\s*[-*•]\s+", "", ln).strip()}
+                        for ln in txt.splitlines()
+                        if ln.strip().startswith(("-", "*", "•"))
+                    ]
+                    if items:
+                        added = screen_watcher.record_findings(items)
+                        if added:
+                            alert_msg = f"[WATCH] {added} new issue(s) spotted in {w_title}: {items[0]['text']}"
+                            event_bus.emit("watch_alert", {"message": alert_msg, "items": items, "window_title": w_title})
+                            event_bus.log("WARNING", "screen_watch", alert_msg)
+                    return
+                except Exception:
+                    continue
+        finally:
+            self._live_watch_lock.release()
+
+    def _is_apply_changes_request(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if not low:
+            return False
+        if self._is_review_or_debug_request(text):
+            return False
+        return bool(
+            re.match(
+                r"^(?:please\s+)?(?:apply\s+(?:these|the|those)?\s*(?:changes|fixes|edits)|save\s+(?:the\s+)?(?:fixed|corrected|updated)\s+version|update\s+(?:this|the)\s+(?:doc|docx|file)|overwrite\s+with\s+(?:the\s+)?fix|apply\s+fix(?:es)?)$",
+                low,
+            )
+        )
+
+    def _is_review_or_debug_request(self, text: str) -> Optional[str]:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if not low:
+            return None
+        doc_pats = (
+            r"\b(?:review|audit|proofread|check)\s+(?:this|the|my|that)?\s*(?:doc|docx|document|pdf|paragraph|essay|report|notes|file)\b",
+            r"\bgrammar\b.*\b(?:check|fix|audit|typos?|karo)\b",
+            r"\btypos?\b.*\b(?:check|fix|find|karo)\b",
+            r"\b(?:rewrite|polish|fix\s+grammar\s+in)\s+(?:this|the|my)?\s*(?:paragraph|sentence|doc|docx|document|text)\b",
+            r"\b(?:is|ye|yeh)\s+(?:doc|docx|document|pdf|paragraph)\s+(?:me|mein|main|pe|par)\s+(?:kya\s+)?(?:mistake|error|galti|typo|grammar)\b",
+        )
+        if any(re.search(p, low) for p in doc_pats):
+            return "doc"
+        code_pats = (
+            r"\b(?:debug|fix\s+errors?\s+in|find\s+bugs?\s+in|review|optimize|refactor)\s+(?:this|the|my|that)?\s*(?:code|script|program|file|function|snippet)\b",
+            r"\b(?:suggest\s+something\s+better|optimize|refactor|debug|review)\b.*\.(?:py|java|kt|cpp|cc|c|cs|js|ts|jsx|tsx|html|css|sql)\b",
+            r"\b(?:local\s+check|quick\s+lint|syntax\s+only|offline\s+check|sirf\s+syntax|local\s+lint|security\s+check|local\s+scan|secret\s+check)\b",
+            r"\b(?:is|ye|yeh)\s+(?:code|script|file|program)\s+(?:me|mein|main)\s+(?:kya\s+)?(?:bug|error|problem|galti|issue)\b",
+            r"\b(?:code|script)\s+review\s+karo\b",
+            r"\bfix\s+(?:all\s+)?bugs?\b",
+            r"\bdebug\b.*\.(?:py|java|kt|cpp|cc|c|cs|js|ts|jsx|tsx|html|css|sql)\b",
+            r"\bfix\s+(?:errors?\s+in\s+)?[^\s]+\.(?:py|java|kt|cpp|cc|c|cs|js|ts|jsx|tsx|html|css|sql)\b",
+        )
+        if any(re.search(p, low) for p in code_pats):
+            return "code"
+        if re.search(r"\b(?:review|audit|proofread|grammar|typos?|mistakes?)\b", low) and re.search(r"\.(?:docx|doc|pdf|txt|md)\b", low):
+            return "doc"
+        return None
+
+    def _extract_explicit_local_path(self, text: str) -> Optional[Path]:
+        raw = text or ""
+        m_abs = re.search(r"[\"']?([A-Za-z]:\\[^\"'\r\n]+?\.(?:py|pyw|java|kt|cpp|cc|c|h|hpp|cs|js|mjs|jsx|ts|tsx|html|htm|css|sql|json|docx|doc|pdf|txt|md|csv))[\"']?", raw)
+        if m_abs:
+            p = Path(m_abs.group(1).strip())
+            if p.is_file():
+                return p.resolve()
+        m_rel = re.search(r"[\"']?([A-Za-z0-9_./\\-]+\.(?:py|pyw|java|kt|cpp|cc|c|h|hpp|cs|js|mjs|jsx|ts|tsx|html|htm|css|sql|json|docx|doc|pdf|txt|md|csv))[\"']?", raw)
+        if m_rel:
+            cand = m_rel.group(1).strip()
+            search_dirs = [
+                BASE_DIR,
+                BASE_DIR / "uploads",
+                GENERATED_CODE_DIR,
+                BASE_DIR / "exports",
+                SANDBOX_DIR,
+                Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+            ]
+            for d in search_dirs:
+                p = (d / cand).resolve()
+                if p.is_file():
+                    return p
+        return None
+
+    def _extract_section(self, md_text: str, heading: str) -> str:
+        pat = rf"(?is)###\s*{re.escape(heading)}\s*\n([\s\S]*?)(?=\n###\s+|\Z)"
+        m = re.search(pat, md_text or "")
+        return m.group(1).strip() if m else ""
+
+    def _resolve_review_target(
+        self,
+        text: str,
+        explicit_attachments: List[Dict[str, Any]],
+        fallback_kind: str,
+    ) -> Dict[str, Any]:
+        target_att: Optional[Dict[str, Any]] = None
+        if explicit_attachments:
+            target_att = explicit_attachments[-1]
+        elif self._last_attachment_ids:
+            active_rows = nova_store.get_uploads_by_ids(self._last_attachment_ids)
+            if active_rows:
+                target_att = active_rows[-1]
+
+        if target_att is not None:
+            fp = Path(str(target_att.get("local_path") or target_att.get("path") or ""))
+            if fp.is_file():
+                ext = fp.suffix.lower()
+                kind = "code" if ext in _CODE_EXTS else ("doc" if ext in _DOC_EXTS else fallback_kind)
+                return {
+                    "source_mode": "upload",
+                    "source_path": str(fp.resolve()),
+                    "filename": str(target_att.get("filename") or fp.name),
+                    "mime_type": str(target_att.get("mime_type") or ""),
+                    "ext": ext,
+                    "kind": kind,
+                }
+
+        explicit_p = self._extract_explicit_local_path(text)
+        if explicit_p is not None:
+            ext = explicit_p.suffix.lower()
+            kind = "code" if ext in _CODE_EXTS else ("doc" if ext in _DOC_EXTS else fallback_kind)
+            return {
+                "source_mode": "path",
+                "source_path": str(explicit_p),
+                "filename": explicit_p.name,
+                "mime_type": "application/pdf" if ext == ".pdf" else "",
+                "ext": ext,
+                "kind": kind,
+            }
+
+        is_mini = bool(self._is_mini_mode_fn()) if self._is_mini_mode_fn else False
+        cap = capture_review_source(is_mini_mode=is_mini)
+        return {
+            "source_mode": "screen_clipboard",
+            "source_path": "",
+            "filename": str(cap.get("window_title") or "active window"),
+            "mime_type": "image/png" if cap.get("png_bytes") else "text/plain",
+            "ext": "",
+            "kind": fallback_kind,
+            "png_bytes": cap.get("png_bytes"),
+            "clipboard_text": cap.get("clipboard_text", ""),
+            "capture_ok": cap.get("ok", False),
+            "capture_error": cap.get("capture_error", ""),
+        }
+
+    def _run_review_or_debug(
+        self,
+        user_prompt: str,
+        explicit_attachments: List[Dict[str, Any]],
+        fallback_kind: str,
+        *,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+
+        tgt = self._resolve_review_target(user_prompt, explicit_attachments, fallback_kind)
+        kind = tgt["kind"]
+        src_mode = tgt["source_mode"]
+        src_path = tgt["source_path"]
+        fname = tgt["filename"]
+        ext = tgt["ext"]
+        lang = EXT_TO_LANG.get(ext, "text")
+
+        contents: List[Any] = []
+        local_report: Optional[LocalReport] = None
+        local_all = None
+        if src_mode in ("upload", "path"):
+            fp = Path(src_path)
+            if ext == ".pdf":
+                if fp.stat().st_size <= 20 * 1024 * 1024:
+                    contents.append(types.Part.from_bytes(data=fp.read_bytes(), mime_type="application/pdf"))
+                else:
+                    contents.append(self.client.files.upload(file=str(fp)))
+            elif ext in (".png", ".jpg", ".jpeg", ".webp"):
+                contents.append(types.Part.from_bytes(data=fp.read_bytes(), mime_type=tgt["mime_type"] or "image/png"))
+                local_all = run_all_local("screen_ocr", [fp.read_bytes()])
+                local_report = local_all.report
+            elif ext in (".docx", ".doc"):
+                extracted = self._extract_document_text(fp, ext)
+                contents.append(f"[Document: {fname}]\n{extracted}")
+                local_all = run_all_local("doc", fp, language=lang)
+                local_report = local_all.report
+            else:
+                extracted = fp.read_text(encoding="utf-8", errors="replace")[:32000]
+                contents.append(f"[File: {fname} ({lang})]\n{extracted}")
+                local_all = run_all_local("code", fp, language=lang)
+                local_report = local_all.report
+        else:
+            if not tgt.get("capture_ok"):
+                raise RuntimeError(f"Could not capture screen or clipboard: {tgt.get('capture_error') or 'no source available'}")
+            if tgt.get("png_bytes"):
+                contents.append(types.Part.from_bytes(data=tgt["png_bytes"], mime_type="image/png"))
+            if tgt.get("clipboard_text"):
+                contents.append(f"[Clipboard text]\n{tgt['clipboard_text']}")
+                local_all = run_all_local(kind, tgt["clipboard_text"], language=lang if kind == "code" else None)
+                local_report = local_all.report
+            elif tgt.get("png_bytes"):
+                local_all = run_all_local("screen_ocr", [tgt["png_bytes"]])
+                local_report = local_all.report
+
+        if local_report is not None:
+            wants_apply_early = bool(re.search(r"\b(?:apply|overwrite|update\s+(?:this|the)\s+(?:doc|docx|file)|save\s+(?:the\s+)?fixed)\b", user_prompt.lower()))
+            ret_local, local_reason = (
+                should_return_local_only(user_prompt, local_all, is_multi_frame=False, wants_apply=wants_apply_early)
+                if local_all is not None
+                else (False, "")
+            )
+            escalate, gate_reason = should_escalate_to_gemini(user_prompt, local_report, is_multi_frame=False)
+            if ret_local:
+                escalate = False
+                gate_reason = local_reason
+            self._record_tool(
+                "local_checks",
+                "warn" if local_report.has_fatal_or_lint_errors else "ok",
+                f"{', '.join(local_report.tools_run)} ({len(local_report.issues)} issue(s))",
+            )
+            if not escalate:
+                badge = "[LOCAL]" if local_report.has_fatal_or_lint_errors else "[LOCAL ONLY - NO API]"
+                self._record_tool(badge, "ok", gate_reason)
+                count = len(local_report.issues)
+                if count > 0:
+                    first_msg = local_report.issues[0].message
+                    spoken = f"Local check found {count} issue(s) — top one: {first_msg[:90]}."
+                    body = (
+                        f"### Issues Found\n{local_report.summary_markdown()}\n\n"
+                        f"### Change Summary\n- Caught locally via {', '.join(local_report.tools_run)} with zero Gemini API calls.\n\n"
+                        f"SPOKEN: {spoken}\n"
+                        f"SUGGESTIONS: Debug this code | Suggest something better | Apply these changes"
+                    )
+                else:
+                    spoken = "Local check looks clean, Boss — 0 syntax or lint errors found."
+                    body = (
+                        f"### Issues Found\n{local_report.summary_markdown()}\n\n"
+                        f"### Change Summary\n- Clean offline pass via {', '.join(local_report.tools_run)} with zero Gemini API calls.\n\n"
+                        f"SPOKEN: {spoken}\n"
+                        f"SUGGESTIONS: Suggest something better | Refactor this code | Logic check"
+                    )
+                return body, "local_only"
+            contents.append(
+                f"STEP 1 LOCAL ANALYZER REPORT ({', '.join(local_report.tools_run)}, reason={gate_reason}):\n"
+                f"{local_report.summary_markdown()}\n"
+                "Do NOT repeat already-caught local syntax/lint lines verbatim; focus on root causes, logic bugs, optimizations, and the complete fix."
+            )
+
+        contents.append(f"User request: {user_prompt}\nTarget: {fname} (source={src_mode})")
+        sys_inst = DEBUG_SYSTEM_INSTRUCTION if kind == "code" else DOC_AUDIT_SYSTEM_INSTRUCTION
+        lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        full_sys = (
+            f"{sys_inst}\n\n"
+            f"CURRENT CONTEXT:\n"
+            f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Source Mode: {src_mode}\n"
+            f"- Target File: {fname}\n"
+        )
+        self._record_tool("debug_code" if kind == "code" else "audit_document", "ok", f"{fname} ({src_mode})")
+
+        raw_text = ""
+        used_model = ""
+        errors: List[str] = []
+        for model_name in MODEL_CHAIN:
+            if self._is_request_stale(req_id, cancel_evt):
+                return "", "cancelled"
+            if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                continue
+            try:
+                resp = self.client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=full_sys,
+                        temperature=0.2,
+                        max_output_tokens=8192,
+                    ),
+                )
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
+                txt = (resp.text or "").strip()
+                if txt:
+                    raw_text = txt
+                    used_model = f"{model_name}+{'debug' if kind == 'code' else 'audit'}"
+                    break
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{model_name} -> {err_str}")
+                event_bus.log("WARNING", "agent_router", f"Review/debug via {model_name} failed", exc)
+                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
+                    self._model_cooldowns[model_name] = time.time() + 60.0
+                continue
+        if not raw_text:
+            raise RuntimeError("All Gemini models failed for review/debug: " + " | ".join(errors))
+
+        clean_body, _, _ = extract_structured_tail(raw_text)
+        issues_md = self._extract_section(clean_body, "Issues Found")
+        corr_section = self._extract_section(clean_body, "Corrected Output")
+        code_blocks = extract_code_blocks(corr_section or clean_body)
+        if kind == "code" and code_blocks:
+            corrected_payload = code_blocks[0]["code"]
+            lang = code_blocks[0]["language"] or lang
+        else:
+            corrected_payload = corr_section or clean_body
+
+        with self._req_lock:
+            self._last_review_state = {
+                "kind": kind,
+                "source_mode": src_mode,
+                "source_path": src_path,
+                "filename": fname,
+                "language": lang,
+                "issues_markdown": issues_md,
+                "corrected_text": corrected_payload,
+            }
+
+        want_auto_apply = bool(re.search(r"\b(?:apply|overwrite|update\s+(?:this|the)\s+(?:doc|docx|file)|save\s+(?:the\s+)?fixed)\b", user_prompt.lower()))
+        if want_auto_apply and src_path:
+            app_res = apply_review_changes(
+                src_path,
+                corrected_payload,
+                kind=kind,
+                original_filename=fname,
+                issues_markdown=issues_md,
+                exports_dir=BASE_DIR / "exports",
+            )
+            if app_res.get("ok"):
+                self._record_tool("apply_review_changes", "ok", str(app_res.get("applied_path") or ""))
+                bak_note = f"\n- Backup: `{app_res['backup_path']}`" if app_res.get("backup_path") else ""
+                applied_md = f"\n\n### Applied File Path\n- Applied: `{app_res['applied_path']}`{bak_note}"
+                m_spk = re.search(r"(?im)^SPOKEN:", raw_text)
+                if m_spk:
+                    raw_text = f"{raw_text[:m_spk.start()].rstrip()}{applied_md}\n\n{raw_text[m_spk.start():]}"
+                else:
+                    raw_text = f"{raw_text.rstrip()}{applied_md}"
+            else:
+                self._record_tool("apply_review_changes", "warn", str(app_res.get("message") or ""))
+        self._record_tool("[LOCAL -> GEMINI]", "ok", f"{fname}")
+        return raw_text, used_model
+
+    def _handle_apply_last_review(self, *, source: str = "chat", speak_reply: bool = True) -> Dict[str, Any]:
+        with self._req_lock:
+            state = dict(self._last_review_state) if self._last_review_state else None
+        if not state:
+            reply = "No pending review or debug fix to apply yet, Boss. Run 'debug this code' or 'review this doc' first."
+            event_bus.emit_tool("apply_review_changes", "warn", "No pending review")
+            msg = event_bus.emit_message("assistant", reply, spoken_text=reply, tools=[{"name": "apply_review_changes", "status": "warn", "summary": "No pending review"}], model="review_router", source=source)
+            if speak_reply and self.speak_fn:
+                self.speak_fn(reply, interrupt=True)
+            return {"ok": False, "exit": False, "reply": reply, "full_markdown": reply, "spoken_summary": reply, "message": msg}
+
+        res = apply_review_changes(
+            state.get("source_path", ""),
+            state.get("corrected_text", ""),
+            kind=state.get("kind", "code"),
+            original_filename=state.get("filename", ""),
+            issues_markdown=state.get("issues_markdown", ""),
+            exports_dir=BASE_DIR / "exports",
+        )
+        status = "ok" if res.get("ok") else "warn"
+        tool = {"name": "apply_review_changes", "status": status, "summary": str(res.get("message") or "")[:160]}
+        event_bus.emit_tool(tool["name"], status, tool["summary"])
+        if res.get("ok"):
+            bak_line = f"\n- Backup: `{res['backup_path']}`" if res.get("backup_path") else ""
+            reply_md = f"### Applied File Path\n- Applied: `{res['applied_path']}`{bak_line}\n\n{res['message']}"
+            spoken = res["message"]
+        else:
+            reply_md = res.get("message") or "Could not apply changes, Boss."
+            spoken = reply_md
+        with self._req_lock:
+            self.last_reply_text = spoken
+            self.last_reply_markdown = reply_md
+        msg = event_bus.emit_message(
+            "assistant",
+            reply_md,
+            spoken_text=spoken,
+            tools=[tool],
+            suggestions=["Review again", "Open exports folder"],
+            model="review_router",
+            source=source,
+        )
+        if speak_reply and self.speak_fn:
+            self.speak_fn(spoken, interrupt=True)
+        return {"ok": bool(res.get("ok")), "exit": False, "reply": reply_md, "full_markdown": reply_md, "spoken_summary": spoken, "result": res, "tools": [tool], "message": msg}
+
+    def _is_code_request(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if not low:
+            return False
+        if re.search(r"\b(?:explain\s+this\s+page|explain\s+what(?:'s|\s+is)\s+on\s+my\s+screen)\b", low):
+            return False
+        lang_alt = r"(?:python|java|javascript|js|typescript|ts|c\+\+|cpp|c#|csharp|kotlin|dart|flutter|go|golang|rust|php|ruby|swift|sql|mysql|postgres|sqlite|html|css|react|node(?:\.js)?|bash|shell|powershell|regex)"
+        patterns = (
+            rf"\b(?:write|generate|create|make|build|give|show|code|convert|translate|port|rewrite|refactor|fix|debug)\b.*(?<!\w){lang_alt}(?!\w)",
+            rf"(?<!\w){lang_alt}(?!\w).*\b(?:code|script|program|snippet|function|class|query|page|navbar|form|app|banao|likho|do)\b",
+            r"\b(?:write|generate|fix|debug|refactor|optimize|convert|translate)\s+(?:a\s+|an\s+|the\s+|this\s+)?(?:code|script|program|function|class|query|snippet|algorithm)\b",
+            r"\b(?:save\s+(?:it\s+)?as)\s+[a-z0-9_.-]+\.(?:py|java|cpp|cc|c|h|cs|kt|js|ts|jsx|tsx|html|css|sql|sh|ps1|json|go|rs|php|rb|dart|swift)\b",
+            r"\b(?:fix|debug|refactor|convert)\s+this\s+(?:code|script|function|snippet)\b",
+            r"\bcode\s+(?:likho|banao|do|dedo|chahiye)\b",
+        )
+        return any(re.search(p, low) for p in patterns)
+
+    def _extract_code_save_target(self, text: str) -> Tuple[Optional[str], str]:
+        raw = (text or "").strip()
+        loc = "desktop" if re.search(r"\bon\s+(?:the\s+|my\s+)?desktop\b", raw, flags=re.IGNORECASE) else "generated_code"
+        ext_alt = r"(?:html|java|json|dart|swift|cpp|hpp|mjs|jsx|tsx|htm|css|sql|ps1|bat|py|cc|cs|kt|js|ts|sh|go|rs|php|rb|c|h)"
+        m = re.search(rf"\b(?:save(?:\s+it|\s+this|\s+code)?\s+as|name\s+(?:it|the\s+file)|file(?:\s+name)?\s*:?)\s+[\"']?(?P<fn>[A-Za-z0-9_.-]+\.{ext_alt})\b[\"']?", raw, flags=re.IGNORECASE)
+        if not m:
+            m = re.search(rf"\b(?:create|make|write)\s+(?:an?\s+)?[\"']?(?P<fn>[A-Za-z0-9_.-]+\.{ext_alt})\b[\"']?(?:\s|$|[,.:;!?])", raw, flags=re.IGNORECASE)
+        if not m:
+            return None, loc
+        fn = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(m.group("fn")).name).strip("._-")
+        if not fn or fn in PROTECTED_FILES:
+            return None, loc
+        return fn, loc
+
+    def _save_generated_code_file(self, filename: str, code: str, location: str = "generated_code") -> Dict[str, Any]:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename or "snippet.txt").name).strip("._-") or "snippet.txt"
+        if safe_name in PROTECTED_FILES:
+            return {"ok": False, "error": f"'{safe_name}' is a protected filename."}
+        if location == "desktop":
+            desk = Path(os.environ.get("USERPROFILE", "")) / "Desktop"
+            base_dir = desk.resolve() if desk.exists() else GENERATED_CODE_DIR
+        else:
+            base_dir = GENERATED_CODE_DIR
+        base_dir.mkdir(parents=True, exist_ok=True)
+        target = (base_dir / safe_name).resolve()
+        if not target.is_relative_to(base_dir):
+            return {"ok": False, "error": "Invalid output filename."}
+        try:
+            target.write_text(code, encoding="utf-8")
+            display = str(target.relative_to(BASE_DIR)) if target.is_relative_to(BASE_DIR) else str(target)
+            event_bus.emit_code(
+                title=target.name,
+                language=_detect_language(target),
+                code=code,
+                file_path=display,
+                saved=True,
+            )
+            event_bus.log("INFO", "agent_router", f"Saved generated code file: {target} ({len(code.encode('utf-8'))} bytes)")
+            return {"ok": True, "path": str(target), "display_path": display, "filename": target.name, "bytes": len(code.encode("utf-8"))}
+        except Exception as exc:
+            event_bus.log("ERROR", "agent_router", f"Failed saving generated code '{safe_name}'", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def _call_gemini_code(
+        self,
+        prompt: str,
+        *,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+        lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        save_name, save_loc = self._extract_code_save_target(prompt)
+        sys_inst = (
+            f"{CODE_SYSTEM_INSTRUCTION}\n\n"
+            f"CURRENT CONTEXT:\n"
+            f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Default Generated Code Directory: {GENERATED_CODE_DIR}\n"
+            + (f"- Target save filename requested by Boss: {save_name} (return the COMPLETE file contents inside one fenced code block)\n" if save_name else "")
+        )
+        errors: List[str] = []
+        raw_text = ""
+        used_model = ""
+        for model_name in MODEL_CHAIN:
+            if self._is_request_stale(req_id, cancel_evt):
+                return "", "cancelled"
+            if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                continue
+            try:
+                resp = self.client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=sys_inst,
+                        temperature=0.25,
+                        max_output_tokens=8192,
+                    ),
+                )
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
+                txt = (resp.text or "").strip()
+                if txt:
+                    raw_text = txt
+                    used_model = f"{model_name}+code"
+                    break
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{model_name} -> {err_str}")
+                event_bus.log("WARNING", "agent_router", f"Code generation via {model_name} failed", exc)
+                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
+                    self._model_cooldowns[model_name] = time.time() + 60.0
+                continue
+        if not raw_text:
+            raise RuntimeError("All Gemini models failed for code generation: " + " | ".join(errors))
+
+        blocks = extract_code_blocks(raw_text)
+        self._record_tool("code_generation", "ok", f"{len(blocks)} block(s) via {used_model}")
+        if save_name and blocks:
+            target_ext = Path(save_name).suffix.lower()
+            target_lang = EXT_TO_LANG.get(target_ext, "")
+            chosen = next((b for b in blocks if b["language"].lower() == target_lang), None)
+            if chosen is None:
+                chosen = max(blocks, key=lambda b: len(b["code"]))
+            saved_res = self._save_generated_code_file(save_name, chosen["code"], location=save_loc)
+            if saved_res.get("ok"):
+                self._record_tool("save_generated_code", "ok", f"Saved {saved_res['path']}")
+                note = f"\n\nSaved to `{saved_res['path']}` ({saved_res['bytes']} bytes)."
+                m_spk = re.search(r"(?im)^SPOKEN:", raw_text)
+                if m_spk:
+                    raw_text = f"{raw_text[:m_spk.start()].rstrip()}{note}\n\n{raw_text[m_spk.start():]}"
+                else:
+                    raw_text = f"{raw_text.rstrip()}{note}\n\nSPOKEN: Saved {save_name} successfully, Boss. Code HUD mein bhi ready hai.\nSUGGESTIONS: Open {save_name} | Explain this code | Modify this code"
+            else:
+                self._record_tool("save_generated_code", "error", str(saved_res.get("error", "")))
+        return raw_text, used_model
+
+    def _is_screen_explain_request(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if not low:
+            return False
+        patterns = (
+            r"\bexplain\s+(?:what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|this\s+page|the\s+page|this\s+screen|this\s+image|this\s+slide|this\s+pdf)\b",
+            r"\bwhat(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen\b",
+            r"\bread\s+(?:this\s+page|this\s+screen|what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen)\b",
+            r"\b(?:is|ye|yeh)\s+(?:page|screen|slide|image)\s+(?:pe|par|per|ko)\s+(?:kya\s+likha\s+hai|samjhao|explain\s+karo)\b",
+            r"\b(?:page|screen)\s+(?:samjhao|explain\s+karo|read\s+karo|padh\s+kar\s+batao)\b",
+        )
+        return any(re.search(p, low) for p in patterns)
+
+    def _explain_screen(
+        self,
+        user_prompt: str,
+        *,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+        is_mini = bool(self._is_mini_mode_fn()) if self._is_mini_mode_fn else False
+        cap = capture_screen_png(is_mini_mode=is_mini)
+        if not cap.get("ok"):
+            raise RuntimeError(str(cap.get("message") or cap.get("error") or "Screen capture failed."))
+        if self._is_request_stale(req_id, cancel_evt):
+            return "", "cancelled"
+        png_bytes = cap["png_bytes"]
+        win_title = str(cap.get("window_title") or "active window")
+        lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
+        sys_inst = (
+            f"{SYSTEM_INSTRUCTION}\n\n"
+            f"CURRENT CONTEXT:\n"
+            f"- ACTIVE RESPONSE LANGUAGE: {lang_profile['label']} ({lang_profile['code']})\n"
+            f"- Captured Window: {win_title}\n"
+            f"- Clearly explain what is visible in the screenshot (PDF text, diagrams, Word doc, photo, or code). "
+            f"Lead with the core takeaway, break down key points/formulas/headings clearly, and keep the SPOKEN tail concise."
+        )
+        prompt_text = f"The user asked: {user_prompt}\nExplain the content currently visible on their screen clearly."
+        part = types.Part.from_bytes(data=png_bytes, mime_type="image/png")
+        self._record_tool("explain_screen", "ok", f"Captured {cap.get('width')}x{cap.get('height')} ({cap.get('mode')})")
+
+        errors: List[str] = []
+        for model_name in MODEL_CHAIN:
+            if self._is_request_stale(req_id, cancel_evt):
+                return "", "cancelled"
+            if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                continue
+            try:
+                resp = self.client.models.generate_content(
+                    model=model_name,
+                    contents=[part, prompt_text],
+                    config=types.GenerateContentConfig(
+                        system_instruction=sys_inst,
+                        temperature=0.3,
+                    ),
+                )
+                if self._is_request_stale(req_id, cancel_evt):
+                    return "", "cancelled"
+                txt = (resp.text or "").strip()
+                if txt:
+                    return txt, f"{model_name}+vision"
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{model_name} -> {err_str}")
+                event_bus.log("WARNING", "agent_router", f"explain_screen via {model_name} failed", exc)
+                if any(tok in err_str for tok in ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED", "ReadTimeout", "Timeout")):
+                    self._model_cooldowns[model_name] = time.time() + 60.0
+                continue
+        raise RuntimeError("All Gemini models failed for screen explanation: " + " | ".join(errors))
 
     def _begin_request(self) -> Tuple[int, threading.Event]:
         with self._req_lock:
@@ -687,6 +1604,17 @@ class AgentRouter:
             router._record_tool("pc_launch_game", "ok" if res.get("ok") else "warn", res.get("message") or res.get("error", ""))
             return json.dumps(res)
 
+        def doc_jump_to_page(page_num: int) -> str:
+            res = jump_to_page(int(page_num))
+            router._record_tool("doc_jump_to_page", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
+        def doc_find_topic(query: str) -> str:
+            candidates = (nova_store.list_uploads() or {}).get("uploads") or []
+            res = find_in_document(query, candidate_files=candidates)
+            router._record_tool("doc_find_topic", "ok" if res.get("ok") else "warn", res.get("message", ""))
+            return json.dumps(res)
+
         def pc_create_document(title: str, content: str = "", doc_type: str = "docx", location: str = "desktop", open_after: bool = True) -> str:
             body = content.strip() or router.last_reply_markdown or router.last_reply_text
             res = pc_controller.create_document(title, body, doc_type=doc_type, location=location, open_after=open_after)
@@ -996,6 +1924,8 @@ class AgentRouter:
             pc_find_and_open_file,
             pc_find_and_open_folder,
             pc_launch_game,
+            doc_jump_to_page,
+            doc_find_topic,
             pc_create_document,
             capture_photo,
             record_webcam_video,
@@ -1908,6 +2838,90 @@ class AgentRouter:
                     res = {"ok": True, "message": f"[dry_run] close {app_target}", "app": app_target} if dry_run else pc_controller.close_app(app_target)
 
         if res is None:
+            w_act = self._is_watch_control_request(text)
+            if w_act is not None:
+                tool_name = "screen_watch"
+                if dry_run:
+                    res = {"ok": True, "action": w_act, "message": f"[dry_run] screen_watch {w_act}"}
+                elif w_act == "start":
+                    res = screen_watcher.start()
+                elif w_act == "stop":
+                    res = screen_watcher.stop()
+                elif w_act == "live_on":
+                    res = screen_watcher.set_live_alerts(True)
+                else:
+                    res = screen_watcher.set_live_alerts(False)
+
+        if res is None:
+            if low in ("mini mode", "floating orb", "compact mode", "shrink nova", "mini orb", "enable mini mode"):
+                tool_name = "window_mode"
+                if dry_run:
+                    res = {"ok": True, "mini_mode": True, "message": "[dry_run] enter mini orb mode"}
+                elif self._window_mode_cb is not None:
+                    res = self._window_mode_cb(True)
+                else:
+                    event_bus.emit("mini_mode", {"enabled": True})
+                    res = {"ok": True, "mini_mode": True, "message": "Switched to Mini Orb Mode, Boss."}
+            elif low in ("expand nova", "full window", "exit mini mode", "restore window", "big window", "normal mode", "disable mini mode"):
+                tool_name = "window_mode"
+                if dry_run:
+                    res = {"ok": True, "mini_mode": False, "message": "[dry_run] exit mini orb mode"}
+                elif self._window_mode_cb is not None:
+                    res = self._window_mode_cb(False)
+                else:
+                    event_bus.emit("mini_mode", {"enabled": False})
+                    res = {"ok": True, "mini_mode": False, "message": "Expanded back to full HUD, Boss."}
+
+        if res is None:
+            m_page = (
+                re.match(r"^(?:please\s+)?(?:go\s+to|jump\s+to|open|show|move\s+to|scroll\s+to)\s+page(?:\s+number|\s+no\.?)?\s+(?P<pg>\d{1,5})$", low)
+                or re.match(r"^(?:please\s+)?page(?:\s+number|\s+no\.?)?\s+(?P<pg>\d{1,5})(?:\s+(?:kholo|pe\s+jao|par\s+jao|open\s+karo|lagao|dikhao))?$", low)
+            )
+            if m_page:
+                pg_num = int(m_page.group("pg"))
+                tool_name = "doc_jump_to_page"
+                res = {"ok": True, "page": pg_num, "message": f"[dry_run] jump to page {pg_num}"} if dry_run else jump_to_page(pg_num)
+
+        if res is None:
+            raw_find = text.strip()
+            m_doc_find_explicit = (
+                re.match(
+                    r"^(?:please\s+)?(?:find|search(?:\s+for)?)\s+(?P<q>.+?)\s+(?:in|inside|on)\s+(?:this|the|my|open)\s+(?:pdf|doc|document|word(?:\s+doc)?|file|page)\s*[.!?]*$",
+                    raw_find,
+                    flags=re.IGNORECASE,
+                )
+                or re.match(
+                    r"^(?:is\s+)?(?:pdf|doc|document|word)\s+(?:me|mein|main|pe|par)\s+(?P<q>.+?)\s+(?:dhundo|dhundho|search\s+karo|find\s+karo)\s*[.!?]*$",
+                    raw_find,
+                    flags=re.IGNORECASE,
+                )
+            )
+            m_doc_find_bare = re.match(
+                r"^(?:please\s+)?find\s+(?P<q>[A-Za-z0-9][A-Za-z0-9 _'-]{1,60})\s*[.!?]*$",
+                raw_find,
+                flags=re.IGNORECASE,
+            )
+            if m_doc_find_explicit:
+                q_doc = m_doc_find_explicit.group("q").strip(" .!?\"'")
+                tool_name = "doc_find_topic"
+                if dry_run:
+                    res = {"ok": True, "query": q_doc, "message": f"[dry_run] find '{q_doc}' in open doc"}
+                else:
+                    candidates = (nova_store.list_uploads() or {}).get("uploads") or []
+                    res = find_in_document(q_doc, candidate_files=candidates)
+            elif m_doc_find_bare:
+                q_doc = m_doc_find_bare.group("q").strip(" .!?\"'")
+                q_low_end = q_doc.lower().split()[-1]
+                file_or_folder_words = {"file", "folder", "directory", "pdf", "docx", "doc", "txt", "xlsx", "csv", "pptx", "ppt", "zip", "png", "jpg", "mp4", "mp3"}
+                if q_low_end not in file_or_folder_words and "." not in q_doc:
+                    tool_name = "doc_find_topic"
+                    if dry_run:
+                        res = {"ok": True, "query": q_doc, "message": f"[dry_run] find '{q_doc}' in open doc"}
+                    else:
+                        candidates = (nova_store.list_uploads() or {}).get("uploads") or []
+                        res = find_in_document(q_doc, candidate_files=candidates)
+
+        if res is None:
             raw_doc = text.strip()
             m_save_last = re.match(
                 r"^(?:please\s+)?(?:write|save|put|export)\s+(?:this|that|it|last\s+answer|last\s+reply)\s+(?:to|in|into)\s+(?:a\s+)?(?P<dtype>word\s+doc(?:ument)?|docx|doc|document|notepad(?:\s+file)?|text\s+file|txt\s+file)(?:\s+(?:named|called)\s+(?P<name>[^,]+?))?(?:\s+(?:on|in)\s+(?P<loc>desktop|project(?:\s+folder)?|nova))?\s*[.!?]*$",
@@ -2442,6 +3456,10 @@ class AgentRouter:
             event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
             return self._handle_repeat_last(source=source, speak_reply=speak_reply)
 
+        if self._is_apply_changes_request(text):
+            event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
+            return self._handle_apply_last_review(source=source, speak_reply=speak_reply)
+
         if match_sleep_phrase(text):
             event_bus.emit_audio_level("mic", 0.0)
             event_bus.set_state("idle", "Standing by")
@@ -2618,7 +3636,22 @@ class AgentRouter:
 
                 my_req_id, my_cancel_evt = self._begin_request()
                 try:
-                    if turn_attachments and not self._needs_live_grounding(text):
+                    review_kind = self._is_review_or_debug_request(text)
+                    if self._is_scroll_errors_request(text) and not self._extract_explicit_local_path(text) and not explicit_attachments:
+                        raw_reply, used_model = self._analyze_watched_screen(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
+                    elif review_kind is not None:
+                        raw_reply, used_model = self._run_review_or_debug(
+                            text,
+                            explicit_attachments or turn_attachments,
+                            review_kind,
+                            req_id=my_req_id,
+                            cancel_evt=my_cancel_evt,
+                        )
+                    elif self._is_screen_explain_request(text):
+                        raw_reply, used_model = self._explain_screen(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
+                    elif self._is_code_request(text) and not turn_attachments:
+                        raw_reply, used_model = self._call_gemini_code(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
+                    elif turn_attachments and not self._needs_live_grounding(text):
                         raw_reply, used_model = self._call_gemini_multimodal(text, turn_attachments)
                     elif self._needs_live_grounding(text):
                         raw_reply, used_model = self._call_gemini_grounded(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
@@ -2654,7 +3687,7 @@ class AgentRouter:
                 spoken = re.sub(r"\bN\.?\s*O\.?\s*V\.?\s*A\.?(?=\s|$|[,.!?;:])", "Nova", spoken, flags=re.IGNORECASE)
                 tools_used = list(self._current_turn_tools)
 
-                created_files = any(t["name"] in ("create_file", "patch_file", "read_workspace_file") for t in tools_used)
+                created_files = any(t["name"] in ("create_file", "patch_file", "read_workspace_file", "save_generated_code") for t in tools_used)
                 if not created_files:
                     for block in extract_code_blocks(clean_reply):
                         event_bus.emit_code(

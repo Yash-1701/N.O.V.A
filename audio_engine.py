@@ -332,7 +332,13 @@ def _normalize_units_and_numbers(text: str, lang_key: str) -> str:
 def normalize_for_tts(text: str, lang_key: str = "english") -> str:
     if not text:
         return ""
-    cleaned = re.sub(r"```[\s\S]*?```", " Code block sent to the code drawer. ", text)
+    has_code = "```" in text
+    has_audit_list = bool(re.search(r"(?im)^###\s*(?:Issues\s+Found|Confirmed\s+Errors|Better\s+Alternatives|Doc\s*/\s*Grammar\s+Issues)\b", text))
+    cleaned = re.sub(r"```[\s\S]*?```", " ", text)
+    if has_audit_list:
+        bullet_count = len(re.findall(r"(?m)^\s*(?:[-*•]|\d+\.)\s+", cleaned))
+        if bullet_count >= 3:
+            return "Review complete hai, Boss. Errors aur suggestions HUD mein list kar diye hain."
     cleaned = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
     cleaned = cleaned.replace("`", "").replace("**", "").replace("*", "").replace("#", "").replace("_", " ")
@@ -341,6 +347,8 @@ def normalize_for_tts(text: str, lang_key: str = "english") -> str:
     cleaned = _normalize_units_and_numbers(cleaned, lang_key)
     cleaned = _normalize_pronunciation(cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if has_code and len(cleaned) < 18:
+        return "Code ready hai, Boss. HUD mein copy button ke saath display kar diya hai."
     return cleaned
 
 def _clean_text_for_speech(text: str, lang_key: str = "english") -> str:
