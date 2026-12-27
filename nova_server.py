@@ -613,10 +613,14 @@ class NovaRuntime:
         stats = pc_controller.get_system_stats()
         alerts_text = reminder_engine.list_active()
         active_alerts_count = 0 if "no active" in alerts_text.lower() else len(alerts_text.split(","))
+        from local_composer import is_local_compose_only, research_cache
+
         return {
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "state": event_bus.state,
             "state_detail": event_bus.state_detail,
+            "local_compose_only": is_local_compose_only(),
+            "research_cache_entries": research_cache.stats()["entries"],
             "wake_enabled": self.wake.wake_enabled,
             "session": self.wake.get_session_state(),
             "language": self.audio.get_language_state(),
@@ -1022,6 +1026,23 @@ async def api_platforms():
     from platform_executor import list_all_platforms_status
 
     return {"ok": True, "platforms": list_all_platforms_status()}
+
+@app.get("/api/research/cache")
+async def api_research_cache():
+    from local_composer import is_local_compose_only, research_cache
+
+    return {
+        "ok": True,
+        "local_compose_only": is_local_compose_only(),
+        "cache": research_cache.stats(),
+    }
+
+@app.post("/api/research/cache/clear")
+async def api_research_cache_clear():
+    from local_composer import research_cache
+
+    cleared = research_cache.clear()
+    return {"ok": True, "cleared": cleared}
 
 @app.post("/api/deliverable/open-file")
 async def api_deliverable_open_file(req: DeliverablePathRequest):

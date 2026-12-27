@@ -226,3 +226,19 @@ Direct use of automatic function calling (AFC) in Models.generate_content is not
 [23:43:30] [INFO] [music_engine] Music engine shut down cleanly.
 [23:43:30] [INFO] [wake_listener] Wake listener stopped cleanly.
 [23:43:31] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-27 00:08:09] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[00:08:11] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[00:08:11] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[00:08:13] [INFO] [nova_server] Startup greeting dispatched (speak=True): Hey Boss, burning the midnight oil? How is your day going?
+[00:08:56] [INFO] [nova_server] Mini mode=ON (method=winforms_invoke, hwnd=2098934, rect=(1748, 848, 152, 152))
+[00:08:59] [INFO] [nova_server] Mini mode=OFF (method=winforms_invoke, hwnd=2098934, rect=(192, 192, 1600, 1025))
+[00:09:07] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[00:09:07] [INFO] [music_engine] Music engine shut down cleanly.
+[00:09:07] [INFO] [wake_listener] Wake listener stopped cleanly.
+[00:09:07] [INFO] [audio_engine] Audio engine shut down cleanly.

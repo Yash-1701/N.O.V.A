@@ -1184,7 +1184,8 @@
     head.className = 'deliverable-head';
     const plat = document.createElement('span');
     plat.className = 'deliverable-plat';
-    plat.textContent = `APP • ${String(d.platform_label || d.platform_key || 'FILE').toUpperCase()}`;
+    const pipeTag = d.pipeline_tag ? `  ${d.pipeline_tag}` : '';
+    plat.textContent = `APP • ${String(d.platform_label || d.platform_key || 'FILE').toUpperCase()}${pipeTag}`;
     const fname = document.createElement('span');
     fname.className = 'badge';
     fname.textContent = d.filename || '';

@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import psutil
 
 from local_checks import run_all_local
+from local_composer import PIPELINE_TAG, polish_text_locally
 from nova_events import event_bus
 from pc_controller import pc_controller
 from screen_doc_helper import apply_review_changes
@@ -685,6 +686,40 @@ class AutoFixer:
             "summary_markdown": summary_md,
             "spoken_summary": spoken,
             "message": spoken,
+        }
+
+    def polish_doc_file(self, file_path: Path, *, apply_changes: bool = True) -> Dict[str, Any]:
+        target = Path(file_path).resolve()
+        if not target.is_file():
+            return {"ok": False, "error": "file_not_found", "message": f"File not found: {target}"}
+        ext = target.suffix.lower()
+        if ext not in (".txt", ".md"):
+            local_res = run_all_local("doc", target)
+            return {
+                "ok": True,
+                "changed": False,
+                "tag": PIPELINE_TAG,
+                "remaining_issues": len(local_res.report.issues),
+                "changes": [],
+                "message": f"Local hygiene scan completed on {target.name} ({len(local_res.report.issues)} issue(s)).",
+            }
+        raw_text = target.read_text(encoding="utf-8", errors="replace")
+        res = polish_text_locally(raw_text)
+        backup_path = ""
+        if apply_changes and res.get("changed"):
+            bak = target.with_suffix(target.suffix + ".bak")
+            shutil.copy2(str(target), str(bak))
+            backup_path = str(bak)
+            target.write_text(res["polished"], encoding="utf-8")
+        return {
+            "ok": True,
+            "file_path": str(target),
+            "backup_path": backup_path,
+            "changed": bool(res.get("changed")),
+            "changes": res.get("changes", []),
+            "diff": res.get("diff", ""),
+            "remaining_issues": int(res.get("remaining_issues", 0)),
+            "tag": PIPELINE_TAG,
         }
 
 auto_fixer = AutoFixer()

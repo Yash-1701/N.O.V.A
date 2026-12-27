@@ -442,6 +442,20 @@ def _render_markdown_into_doc(doc: Any, markdown_body: str, is_script: bool = Fa
             spacer.paragraph_format.space_after = Pt(4)
             continue
 
+        m_q = re.match(r"^>\s*(.+)$", ln)
+        if m_q:
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Inches(0.35)
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(6)
+            p.paragraph_format.line_spacing = 1.15
+            r_bar = p.add_run("▎ ")
+            r_bar.bold = True
+            r_bar.font.color.rgb = RGBColor(14, 116, 144)
+            _add_inline_runs(p, m_q.group(1).strip())
+            i += 1
+            continue
+
         m_h = re.match(r"^(#{1,3})\s+(.+)$", ln)
         if m_h:
             lvl = min(3, len(m_h.group(1)))
@@ -520,6 +534,7 @@ def build_code_file(
     platform_key: str = "antigravity",
     output_dir: Optional[Path] = None,
     launch: bool = False,
+    pipeline_tag: str = "",
     summary: str = "",
 ) -> Dict[str, Any]:
     return build_code_project(
@@ -529,6 +544,7 @@ def build_code_file(
         output_dir=output_dir,
         force_folder=False,
         launch=launch,
+        pipeline_tag=pipeline_tag,
         summary=summary,
     )
 
@@ -540,6 +556,7 @@ def build_code_project(
     output_dir: Optional[Path] = None,
     force_folder: bool = False,
     launch: bool = True,
+    pipeline_tag: str = "",
     summary: str = "",
 ) -> Dict[str, Any]:
     if not files:
@@ -624,6 +641,7 @@ def build_code_project(
         "launched": bool(launch_res.get("launched")),
         "local_issues": total_issues,
         "local_tools": tools_seen,
+        "pipeline_tag": pipeline_tag,
         "stats_label": stats_label,
         "summary": msg,
         "message": msg,
@@ -641,6 +659,7 @@ def build_docx_file(
     is_script: bool = False,
     target_pages: int = 0,
     add_title_page: Optional[bool] = None,
+    pipeline_tag: str = "",
     summary: str = "",
 ) -> Dict[str, Any]:
     if _docx is None:
@@ -749,6 +768,7 @@ def build_docx_file(
         "is_script": is_script,
         "launched": bool(launch_res.get("launched")),
         "local_issues": len(local_res.report.issues),
+        "pipeline_tag": pipeline_tag,
         "stats_label": stats_label,
         "summary": msg,
         "message": msg,
@@ -765,6 +785,7 @@ def build_xlsx_file(
     output_dir: Optional[Path] = None,
     launch: bool = False,
     platform_key: str = "excel",
+    pipeline_tag: str = "",
     summary: str = "",
 ) -> Dict[str, Any]:
     if _openpyxl is None:
@@ -849,6 +870,7 @@ def build_xlsx_file(
         "rows_count": len(rows),
         "formula_count": formula_count,
         "launched": bool(launch_res.get("launched")),
+        "pipeline_tag": pipeline_tag,
         "stats_label": stats_label,
         "summary": msg,
         "message": msg,
@@ -873,6 +895,7 @@ def build_balance_sheet_xlsx(
     filename: str = "",
     output_dir: Optional[Path] = None,
     launch: bool = True,
+    pipeline_tag: str = "",
     summary: str = "",
 ) -> Dict[str, Any]:
     if _openpyxl is None:
@@ -1020,6 +1043,7 @@ def build_balance_sheet_xlsx(
         "rows_count": item_count,
         "formula_count": formula_count,
         "launched": bool(launch_res.get("launched")),
+        "pipeline_tag": pipeline_tag,
         "stats_label": stats_label,
         "summary": msg,
         "message": msg,

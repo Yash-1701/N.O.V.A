@@ -32,6 +32,17 @@ from flash_briefing import (
 from home_controller import home_controller
 from local_analyzer import LocalReport, run_local_checks, should_escalate_to_gemini
 from local_checks import run_all_local, should_return_local_only
+from local_composer import (
+    PIPELINE_TAG,
+    build_bundle_from_snippets,
+    compose_doc_markdown,
+    compose_qa_answer,
+    compose_txt_note,
+    is_local_compose_only,
+    normalize_numeric_sheet,
+    parse_research_bundle,
+    research_cache,
+)
 from interactive_skills import skill_router
 from media_controller import media_controller
 from media_router import open_media as route_open_media
@@ -1260,7 +1271,33 @@ class AgentRouter:
             )
 
         elif platform_key == "word":
-            if target_pages > 3:
+            if is_local_compose_only() and not is_script:
+                event_bus.set_state("thinking", "Gathering research facts...")
+                bundle = self._retrieve_research_bundle(
+                    user_prompt,
+                    use_grounding=True,
+                    doc_mode=True,
+                    target_pages=max(2, target_pages),
+                    req_id=req_id,
+                    cancel_evt=cancel_evt,
+                )
+                if bundle.get("cancelled"):
+                    return "", "cancelled"
+                doc_title, assembled_md, assembled_chapters = compose_doc_markdown(bundle, target_pages=max(2, target_pages))
+                deliv = build_docx_file(
+                    doc_title,
+                    assembled_md,
+                    chapters=assembled_chapters or None,
+                    subtitle=f"Compiled Locally from Retrieved Facts ({PIPELINE_TAG})",
+                    filename=doc_title,
+                    output_dir=out_dir,
+                    launch=want_launch,
+                    is_script=False,
+                    target_pages=max(2, target_pages),
+                    pipeline_tag=PIPELINE_TAG,
+                )
+                used_model = f"{bundle.get('retrieval_source', 'research')}+local_compose"
+            elif target_pages > 3:
                 num_sections = max(4, min(18, target_pages if target_pages <= 12 else round(target_pages * 0.7)))
                 words_per_sec = max(300, min(750, round((target_pages * 360) / num_sections)))
                 outline_prompt = (
@@ -1404,6 +1441,7 @@ class AgentRouter:
                     filename=str(data.get("filename") or "Balance_Sheet.xlsx"),
                     output_dir=out_dir,
                     launch=want_launch,
+                    pipeline_tag=PIPELINE_TAG if is_local_compose_only() else "",
                     summary=str(data.get("summary") or ""),
                 )
             else:
@@ -1416,29 +1454,18 @@ class AgentRouter:
                 raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=4096, req_id=req_id, cancel_evt=cancel_evt, tag="excel")
                 if used_model == "cancelled":
                     return "", "cancelled"
-                data = self._parse_json_object(raw_gen) or {}
-                title = str(data.get("title") or "Spreadsheet")
-                fn = str(data.get("filename") or title)
-                headers = list(data.get("headers") or ["Date", "Category", "Description", "Amount"])
-                rows = list(data.get("rows") or [["2026-12-26", "General", "Sample entry", 500]])
-                formulas = list(data.get("summary_formulas") or [])
-                curr_cols = list(data.get("currency_cols") or [])
-                if not formulas:
-                    for idx, h in enumerate(headers, start=1):
-                        if any(k in str(h).lower() for k in ("amount", "cost", "price", "total", "debit", "credit", "expense", "revenue", "profit", "salary")):
-                            formulas.append({"col": idx, "formula": "SUM"})
-                            if idx not in curr_cols:
-                                curr_cols.append(idx)
+                data = normalize_numeric_sheet(self._parse_json_object(raw_gen) or {}, fallback_title="Spreadsheet")
                 deliv = build_xlsx_file(
-                    title,
-                    headers,
-                    rows,
-                    summary_formulas=formulas,
-                    currency_cols=curr_cols,
-                    filename=fn,
+                    data["title"],
+                    data["headers"],
+                    data["rows"],
+                    summary_formulas=data["summary_formulas"],
+                    currency_cols=data["currency_cols"],
+                    filename=data["filename"],
                     output_dir=out_dir,
                     launch=want_launch,
-                    summary=str(data.get("summary") or ""),
+                    pipeline_tag=PIPELINE_TAG if is_local_compose_only() else "",
+                    summary=data["summary"],
                 )
 
             open_phrase = "khol diya hai" if deliv.get("launched") else "save kar diya hai"
@@ -1484,18 +1511,27 @@ class AgentRouter:
             )
 
         else:
-            gen_prompt = (
-                f"Create concise clean text notes for Notepad based on: {user_prompt}\n"
-                "First line: `FILENAME: <clean_name.txt>`\n"
-                "Then write clean plain text."
-            )
-            raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=3072, req_id=req_id, cancel_evt=cancel_evt, tag="notepad")
-            if used_model == "cancelled":
-                return "", "cancelled"
-            m_fn = re.search(r"(?im)^FILENAME:\s*([^\s`]+)", raw_gen)
-            fn = m_fn.group(1).strip(" `") if m_fn else "NOVA_Note.txt"
-            clean_txt = re.sub(r"(?im)^FILENAME:.*$", "", raw_gen).strip()
-            deliv = build_code_file(fn, clean_txt, platform_key="notepad", output_dir=out_dir, launch=want_launch)
+            if is_local_compose_only():
+                bundle = self._retrieve_research_bundle(user_prompt, use_grounding=True, req_id=req_id, cancel_evt=cancel_evt)
+                if bundle.get("cancelled"):
+                    return "", "cancelled"
+                fn = f"{re.sub(r'[^a-zA-Z0-9]+', '_', bundle.get('title') or 'NOVA_Note')[:40]}.txt"
+                clean_txt = compose_txt_note(bundle)
+                deliv = build_code_file(fn, clean_txt, platform_key="notepad", output_dir=out_dir, launch=want_launch, pipeline_tag=PIPELINE_TAG)
+                used_model = f"{bundle.get('retrieval_source', 'research')}+local_compose"
+            else:
+                gen_prompt = (
+                    f"Create concise clean text notes for Notepad based on: {user_prompt}\n"
+                    "First line: `FILENAME: <clean_name.txt>`\n"
+                    "Then write clean plain text."
+                )
+                raw_gen, used_model = self._gemini_text(gen_prompt, max_tokens=3072, req_id=req_id, cancel_evt=cancel_evt, tag="notepad")
+                if used_model == "cancelled":
+                    return "", "cancelled"
+                m_fn = re.search(r"(?im)^FILENAME:\s*([^\s`]+)", raw_gen)
+                fn = m_fn.group(1).strip(" `") if m_fn else "NOVA_Note.txt"
+                clean_txt = re.sub(r"(?im)^FILENAME:.*$", "", raw_gen).strip()
+                deliv = build_code_file(fn, clean_txt, platform_key="notepad", output_dir=out_dir, launch=want_launch)
             open_phrase = "khol diya hai" if deliv.get("launched") else "save kar diya hai"
             spoken = f"Notepad file '{deliv['filename']}' Desktop par {open_phrase}, Boss."
             body_md = f"### Deliverable Ready (Notepad)\n- **Saved Path:** `{deliv['file_path']}`\n"
@@ -2842,6 +2878,143 @@ class AgentRouter:
 
         return lines[:8]
 
+    def _extract_grounding_sources(self, resp: Any) -> List[Dict[str, str]]:
+        out: List[Dict[str, str]] = []
+        try:
+            cands = getattr(resp, "candidates", None) or []
+            for cand in cands[:1]:
+                gm = getattr(cand, "grounding_metadata", None)
+                chunks = getattr(gm, "grounding_chunks", None) or []
+                for ch in chunks[:8]:
+                    web = getattr(ch, "web", None)
+                    if web:
+                        uri = str(getattr(web, "uri", "") or "").strip()
+                        title = str(getattr(web, "title", "") or uri or "Web Source").strip()
+                        if uri or title:
+                            out.append({"title": title, "url": uri, "date": ""})
+        except Exception:
+            pass
+        return out
+
+    def _is_factual_qa(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if not low:
+            return False
+        if re.search(r"\b(?:hi|hello|hey|good morning|good afternoon|good evening|good night|thanks|thank you|bye|how are you|kaise ho)\b", low) and len(low.split()) <= 5:
+            return False
+        return bool(re.match(
+            r"^(?:what\s+is|what\s+are|what's|who\s+is|who\s+was|who\s+are|when\s+did|when\s+was|when\s+is|where\s+is|where\s+are|why\s+is|why\s+do|why\s+does|how\s+does|how\s+do|how\s+many|define|explain|tell\s+me\s+about|facts\s+about|difference\s+between|compare|history\s+of|overview\s+of)\b",
+            low,
+        )) or low.endswith("?")
+
+    def _retrieve_research_bundle(
+        self,
+        query: str,
+        *,
+        use_grounding: bool = True,
+        doc_mode: bool = False,
+        target_pages: int = 2,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        cache_key = f"{'doc' if doc_mode else 'qa'}::{target_pages if doc_mode else 0}::{query}"
+        cached = research_cache.get(cache_key)
+        if cached:
+            self._record_tool("research_cache", "ok", f"Cache hit ({len(cached.get('facts', []))} facts)")
+            return cached
+
+        if self.client is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+
+        now_str = datetime.datetime.now().strftime("%A, %B %d, %Y")
+        if doc_mode:
+            num_secs = max(3, min(10, target_pages))
+            sec_schema = (
+                f'Include {num_secs} structured sections inside "sections", each with concise factual "bullets" (4-8 short facts each), '
+                'one "callout" takeaway line, and an optional "table" ({"headers": [...], "rows": [[...]]}).'
+            )
+        else:
+            sec_schema = 'Leave "sections" as [] unless multi-part breakdown is genuinely needed.'
+
+        research_prompt = (
+            f"Today's date is {now_str}.\n"
+            "ROLE: STRICT RESEARCH RETRIEVAL ONLY.\n"
+            "Do NOT draft essays, narratives, long paragraphs, or final prose documents.\n"
+            "Return ONLY structured JSON inside ```json ... ``` with factual knowledge gathered for the query:\n"
+            '{"title": "Short Title", "direct_answer": "1 concise factual sentence", '
+            '"facts": ["short atomic fact 1", "short atomic fact 2"], '
+            '"definitions": [{"term": "...", "definition": "concise definition"}], '
+            '"metrics": [{"label": "...", "value": "...", "context": "..."}], '
+            '"entities": ["Entity1", "Entity2"], '
+            '"dates": [{"date": "YYYY or date", "event": "..."}], '
+            '"sections": [{"heading": "...", "bullets": ["..."], "callout": "...", "table": {"headers": ["..."], "rows": [["..."]]}}], '
+            '"sources": [{"title": "...", "url": "...", "date": "..."}]}\n'
+            f"{sec_schema}\n"
+            "Use English/Roman script only.\n"
+            f"Query: {query}"
+        )
+
+        if use_grounding and time.time() >= self._grounding_cooldown_until:
+            for model_name in MODEL_CHAIN:
+                if self._is_request_stale(req_id, cancel_evt):
+                    return {"cancelled": True}
+                if self._model_cooldowns.get(model_name, 0.0) > time.time():
+                    continue
+                try:
+                    resp = self.client.models.generate_content(
+                        model=model_name,
+                        contents=research_prompt,
+                        config=types.GenerateContentConfig(
+                            tools=[{"google_search": {}}],
+                            temperature=0.1,
+                            max_output_tokens=6144 if doc_mode else 3072,
+                        ),
+                    )
+                    if self._is_request_stale(req_id, cancel_evt):
+                        return {"cancelled": True}
+                    txt = (resp.text or "").strip()
+                    if txt:
+                        extra_src = self._extract_grounding_sources(resp)
+                        bundle = parse_research_bundle(txt, query, extra_sources=extra_src, retrieval_source=f"{model_name}+search_research")
+                        research_cache.set(cache_key, bundle)
+                        self._record_tool("research_retrieval", "ok", f"{len(bundle.get('facts', []))} facts, {len(bundle.get('sources', []))} sources ({model_name})")
+                        return bundle
+                except Exception as exc:
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    event_bus.log("INFO", "agent_router", f"Research grounding via {model_name} unavailable ({err_str[:120]})")
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        self._grounding_cooldown_until = time.time() + 300.0
+                        break
+                    if any(tok in err_str for tok in ("503", "504", "UNAVAILABLE", "DEADLINE", "ReadTimeout", "Timeout")):
+                        self._model_cooldowns[model_name] = time.time() + 60.0
+                    continue
+
+        if self._is_request_stale(req_id, cancel_evt):
+            return {"cancelled": True}
+        web_lines = self._fetch_live_web_context(query)
+        has_wiki = any(str(w).startswith("[Wikipedia") for w in web_lines)
+        if web_lines and not doc_mode and (has_wiki or self._needs_live_grounding(query)):
+            bundle = build_bundle_from_snippets(query, web_lines, retrieval_source="live_web_rss")
+            research_cache.set(cache_key, bundle)
+            self._record_tool("live_web_search", "ok", f"{len(bundle.get('facts', []))} live fact snippet(s)")
+            return bundle
+
+        snippet_ctx = ("\n\nLive Web Context:\n" + "\n".join(f"- {w}" for w in web_lines)) if web_lines else ""
+        raw_txt, src_model = self._gemini_text(
+            research_prompt + snippet_ctx,
+            max_tokens=6144 if doc_mode else 3072,
+            temperature=0.1,
+            req_id=req_id,
+            cancel_evt=cancel_evt,
+            tag="research_facts",
+        )
+        if src_model == "cancelled":
+            return {"cancelled": True}
+        bundle = parse_research_bundle(raw_txt, query, retrieval_source=src_model)
+        research_cache.set(cache_key, bundle)
+        self._record_tool("research_retrieval", "ok", f"{len(bundle.get('facts', []))} facts, {len(bundle.get('sources', []))} sources")
+        return bundle
+
     def _call_gemini_grounded(
         self,
         prompt: str,
@@ -2855,6 +3028,17 @@ class AgentRouter:
         now_dt = datetime.datetime.now()
         now_str = now_dt.strftime("%A, %B %d, %Y %I:%M %p")
         stamp_str = now_dt.strftime("%Y-%m-%d %H:%M")
+
+        if is_local_compose_only():
+            bundle = self._retrieve_research_bundle(prompt, use_grounding=True, doc_mode=False, req_id=req_id, cancel_evt=cancel_evt)
+            if bundle.get("cancelled"):
+                return "", "cancelled"
+            note = (
+                f"\n\n*Freshness note: Retrieved {'from local cache' if bundle.get('cache_hit') else f'at {stamp_str}'} "
+                "and assembled deterministically on-device.*"
+            )
+            md, spoken = compose_qa_answer(bundle, freshness_note=note)
+            return f"{md}\n\nSPOKEN: {spoken}", f"{bundle.get('retrieval_source', 'research')}+local_compose"
         lang_profile = LANGUAGE_PROFILES.get(self.active_language, LANGUAGE_PROFILES["english"])
         store_memories = nova_store.format_memories_for_prompt(limit=15)
         sys_inst = (
@@ -4377,7 +4561,7 @@ class AgentRouter:
                         raw_reply, used_model = self._call_gemini_code(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
                     elif turn_attachments and not self._needs_live_grounding(text):
                         raw_reply, used_model = self._call_gemini_multimodal(text, turn_attachments)
-                    elif self._needs_live_grounding(text):
+                    elif self._needs_live_grounding(text) or (is_local_compose_only() and self._is_factual_qa(text)):
                         raw_reply, used_model = self._call_gemini_grounded(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
                     else:
                         raw_reply, used_model = self._call_gemini_with_fallback(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
