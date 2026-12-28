@@ -10,6 +10,19 @@
 <body data-state="idle">
   <div class="hud-bg" aria-hidden="true"></div>
 
+  <aside class="meet-overlay" id="meet-overlay" hidden aria-label="Meet Silent Overlay">
+    <div class="meet-ov-head">
+      <span class="meet-ov-badge"><span class="meet-dot" aria-hidden="true"></span>MEET • SILENT</span>
+      <div class="meet-ov-actions">
+        <button type="button" class="mini-btn" id="btn-overlay-ct" title="Toggle Click-Through" aria-pressed="false">CT</button>
+        <button type="button" class="mini-btn mini-btn-close" id="btn-overlay-exit" title="Exit Meet Mode" aria-label="Exit Meet Mode">&times;</button>
+      </div>
+    </div>
+    <div class="meet-ov-q" id="overlay-q">Listening silently for meeting questions...</div>
+    <div class="meet-ov-direct" id="overlay-direct"></div>
+    <ul class="meet-ov-bullets" id="overlay-bullets"></ul>
+  </aside>
+
   <div class="hud-shell">
 
     <header class="status-strip" role="banner">

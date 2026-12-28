@@ -1,1 +1,161 @@
-{}
+{
+  "qa 0 difference between ram and rom::9280ffeab900618c": {
+    "query": "qa::0::difference between RAM and ROM",
+    "ts": 1798467215.6750827,
+    "fetched_at": "2026-12-28 19:43",
+    "bundle": {
+      "title": "Difference Between RAM and ROM",
+      "query": "difference between RAM and ROM",
+      "direct_answer": "RAM is volatile memory used for temporary data storage during active processing, whereas ROM is non-volatile memory used for permanent storage of essential system instructions.",
+      "facts": [
+        "RAM loses its data when power is turned off, making it volatile.",
+        "ROM retains its data even when power is turned off, making it non-volatile.",
+        "RAM allows both read and write operations at high speeds.",
+        "ROM is primarily read-only memory under normal operating conditions."
+      ],
+      "definitions": [
+        {
+          "term": "RAM",
+          "definition": "Random Access Memory used by the computer to hold data and instructions currently in use."
+        },
+        {
+          "term": "ROM",
+          "definition": "Read-Only Memory containing permanent startup instructions and firmware like the BIOS."
+        }
+      ],
+      "comparison": {
+        "left": "RAM",
+        "right": "ROM",
+        "rows": [
+          {
+            "aspect": "Volatility",
+            "left": "Volatile (loses data on power loss)",
+            "right": "Non-volatile (retains data on power loss)"
+          },
+          {
+            "aspect": "Data Access",
+            "left": "Read and Write",
+            "right": "Primarily Read-Only"
+          },
+          {
+            "aspect": "Speed",
+            "left": "Extremely fast",
+            "right": "Slower than RAM"
+          },
+          {
+            "aspect": "Primary Use",
+            "left": "Active OS and application data",
+            "right": "Bootloader and firmware storage"
+          }
+        ]
+      },
+      "metrics": [],
+      "entities": [
+        "RAM",
+        "ROM"
+      ],
+      "dates": [],
+      "sections": [],
+      "sources": [],
+      "retrieval_source": "gemini-3.5-flash-lite+research_facts",
+      "fetched_at": "2026-12-28 19:43"
+    }
+  },
+  "qa 0 what is the time::e3ad25493b586ee5": {
+    "query": "qa::0::what is the time",
+    "ts": 1798467599.005394,
+    "fetched_at": "2026-12-28 19:49",
+    "bundle": {
+      "title": "Time",
+      "query": "what is the time",
+      "direct_answer": "Time is the continuous progression of existence that occurs in an apparently irreversible succession from the past, through the present, and into the future.",
+      "facts": [
+        "Time is the continuous progression of existence.",
+        "It occurs in an apparently irreversible succession from the past, through the present, and into the future."
+      ],
+      "definitions": [
+        {
+          "term": "Time",
+          "definition": "The continuous progression of existence occurring in an irreversible succession from past through present to future."
+        }
+      ],
+      "comparison": null,
+      "metrics": [],
+      "entities": [
+        "Time"
+      ],
+      "dates": [],
+      "sections": [],
+      "sources": [
+        {
+          "title": "Wikipedia: Time",
+          "url": "https://en.wikipedia.org/wiki/Time",
+          "date": ""
+        }
+      ],
+      "retrieval_source": "gemini-3.5-flash-lite+research_facts",
+      "fetched_at": "2026-12-28 19:49"
+    }
+  },
+  "qa 0 different nova nova difference between ram ::cc19d5a8b38252af": {
+    "query": "qa::0::different nova nova difference between RAM and ROM",
+    "ts": 1798467967.2053843,
+    "fetched_at": "2026-12-28 19:56",
+    "bundle": {
+      "title": "Difference Between RAM and ROM",
+      "query": "different nova nova difference between RAM and ROM",
+      "direct_answer": "RAM is volatile memory used for temporary data storage during active processing, whereas ROM is non-volatile memory used for permanent storage of firmware and boot instructions.",
+      "facts": [
+        "RAM stands for Random Access Memory and loses its data when power is turned off.",
+        "ROM stands for Read-Only Memory and retains its data permanently even without power."
+      ],
+      "definitions": [
+        {
+          "term": "RAM",
+          "definition": "Volatile computer memory that can be read and changed in any order, used to store working data and machine code."
+        },
+        {
+          "term": "ROM",
+          "definition": "Non-volatile memory used in computers and other electronic devices for permanent or semi-permanent data storage."
+        }
+      ],
+      "comparison": {
+        "left": "RAM",
+        "right": "ROM",
+        "rows": [
+          {
+            "aspect": "Volatility",
+            "left": "Volatile (loses data on power loss)",
+            "right": "Non-volatile (retains data without power)"
+          },
+          {
+            "aspect": "Primary Function",
+            "left": "Stores active data and instructions for the CPU",
+            "right": "Stores permanent boot firmware and system instructions"
+          },
+          {
+            "aspect": "Read/Write Capability",
+            "left": "Read and write",
+            "right": "Primarily read-only"
+          }
+        ]
+      },
+      "metrics": [],
+      "entities": [
+        "RAM",
+        "ROM"
+      ],
+      "dates": [],
+      "sections": [],
+      "sources": [
+        {
+          "title": "Wikipedia: ZX80",
+          "url": "https://en.wikipedia.org/wiki/ZX80",
+          "date": "2026"
+        }
+      ],
+      "retrieval_source": "gemini-3.5-flash-lite+research_facts",
+      "fetched_at": "2026-12-28 19:56"
+    }
+  }
+}

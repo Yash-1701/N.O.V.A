@@ -112,6 +112,80 @@ class ResearchCache:
 
 research_cache = ResearchCache()
 
+_NOISE_PATTERNS = re.compile(
+    r"\b(?:top\s+\d+\s+videos?|best\s+(?:phones?|laptops?|deals?)|buy\s+now|price\s+in\s+india|unboxing|review\s*[-–|]|coupon|subscribe|click\s+here|sponsored|read\s+more|cookie\s+policy|sign\s+in|log\s+in|pw\s*-\s*pw|medium\s*$)\b",
+    re.IGNORECASE,
+)
+
+_STOPWORDS = {
+    "what", "is", "are", "was", "were", "the", "a", "an", "and", "or", "of", "in", "on", "to", "for",
+    "with", "from", "by", "about", "into", "that", "this", "these", "those", "how", "why", "when",
+    "where", "who", "which", "does", "do", "did", "can", "could", "should", "would", "difference",
+    "between", "compare", "vs", "versus", "explain", "define", "tell", "me", "please", "give", "brief",
+}
+
+def _query_keywords(query: str) -> List[str]:
+    tokens = re.findall(r"[a-zA-Z0-9+#]{2,}", (query or "").lower())
+    return list(dict.fromkeys(t for t in tokens if t not in _STOPWORDS))
+
+def _extract_comparison_pair(query: str) -> Optional[Tuple[str, str]]:
+    low = re.sub(r"\s+", " ", (query or "").strip()).strip(" .!?")
+    m = re.search(r"\bdifference\s+between\s+(.+?)\s+and\s+(.+?)(?:\s+in\s+.+)?$", low, re.IGNORECASE)
+    if m:
+        return m.group(1).strip(" ?."), m.group(2).strip(" ?.")
+    m = re.search(r"\bcompare\s+(.+?)\s+(?:and|with|to|vs\.?|versus)\s+(.+?)$", low, re.IGNORECASE)
+    if m:
+        return m.group(1).strip(" ?."), m.group(2).strip(" ?.")
+    m = re.search(r"^(.+?)\s+(?:vs\.?|versus)\s+(.+?)$", low, re.IGNORECASE)
+    if m:
+        return m.group(1).strip(" ?."), m.group(2).strip(" ?.")
+    return None
+
+def _clean_snippet_text(raw: str) -> str:
+    s = str(raw or "").strip()
+    s = re.sub(r"^\[(?:Wikipedia|News)[^\]]*\]\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\(?https?://[^\s\)\]>]+\)?", "", s)
+    s = re.sub(r"\s+[-–|]\s+(?:Medium|YouTube|Reddit|Quora|PW|NDTV|Forbes|India Today)\s*$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip(" -*•|")
+    return s
+
+def _looks_truncated_or_noisy(text: str, query: str) -> bool:
+    if not text or len(text) < 20:
+        return True
+    if _NOISE_PATTERNS.search(text):
+        return True
+    if re.search(r"\b(?:apple\s+iigs|cd-rom|dvd-rom|blu-ray|floppy\s+disk|smartphone\s+review)\b", text.lower()):
+        if not re.search(r"\b(?:apple|iigs|cd-rom|dvd|blu-ray|floppy|phone|review)\b", (query or "").lower()):
+            return True
+    words = text.split()
+    if words and words[-1].lower().strip(",;:") in ("is", "are", "was", "were", "also", "and", "or", "the", "a", "an", "to", "of", "in", "for", "with", "that", "which", "as", "by"):
+        return True
+    if re.match(r"^[a-z]", text) and not re.match(r"^(?:e\.g\.|i\.e\.|macOS|iOS|iPhone|eBPF|n8n)", text):
+        if len(words) < 8:
+            return True
+    return False
+
+def _relevance_score(text: str, keywords: List[str]) -> float:
+    if not keywords:
+        return 1.0
+    low = text.lower()
+    hits = sum(1 for kw in keywords if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", low))
+    return hits / len(keywords)
+
+def _filter_quality_facts(raw_facts: List[str], query: str, *, min_score: float = 0.25) -> List[str]:
+    keywords = _query_keywords(query)
+    scored: List[Tuple[float, str]] = []
+    for rf in _dedupe_strings(raw_facts):
+        cleaned = _clean_snippet_text(rf)
+        if _looks_truncated_or_noisy(cleaned, query):
+            continue
+        score = _relevance_score(cleaned, keywords)
+        if keywords and score < min_score:
+            continue
+        scored.append((score, cleaned))
+    scored.sort(key=lambda pair: (-pair[0], len(pair[1])))
+    return [txt for _, txt in scored]
+
 def _dedupe_strings(items: List[str]) -> List[str]:
     seen = set()
     out: List[str] = []
@@ -236,12 +310,29 @@ def parse_research_bundle(
         if not direct and facts:
             direct = facts[0]
         title = str(parsed.get("title") or query).strip()
+        comp_raw = parsed.get("comparison") if isinstance(parsed.get("comparison"), dict) else None
+        comp_clean = None
+        if comp_raw and isinstance(comp_raw.get("rows"), list) and comp_raw.get("rows"):
+            comp_clean = {
+                "left": str(comp_raw.get("left") or "Option A").strip(),
+                "right": str(comp_raw.get("right") or "Option B").strip(),
+                "rows": [
+                    {
+                        "aspect": str(r.get("aspect") or "").strip(),
+                        "left": str(r.get("left") or "").strip(),
+                        "right": str(r.get("right") or "").strip(),
+                    }
+                    for r in comp_raw["rows"][:8]
+                    if isinstance(r, dict) and (r.get("aspect") or r.get("left") or r.get("right"))
+                ],
+            }
         return {
             "title": title[:140],
             "query": query,
             "direct_answer": direct,
             "facts": facts,
             "definitions": defs_out,
+            "comparison": comp_clean,
             "metrics": metrics_out,
             "entities": entities,
             "dates": dates_out,
@@ -296,14 +387,18 @@ def build_bundle_from_snippets(query: str, snippets: List[str], retrieval_source
             facts.append(s_clean)
     wiki_facts = [f for f in _dedupe_strings(facts) if f.startswith("[Wikipedia")]
     other_facts = [f for f in _dedupe_strings(facts) if not f.startswith("[Wikipedia")]
-    deduped = wiki_facts + other_facts
-    direct = re.sub(r"^\[Wikipedia[^\]]*\]\s*", "", deduped[0]).strip() if deduped else "No live facts retrieved."
+    filtered_wiki = _filter_quality_facts(wiki_facts, query, min_score=0.45)
+    filtered_other = _filter_quality_facts(other_facts, query, min_score=0.45)
+    deduped = filtered_wiki + filtered_other
+    direct = deduped[0] if deduped else ""
     return {
         "title": query[:140],
         "query": query,
         "direct_answer": direct,
         "facts": deduped,
+        "quality_low": len(deduped) == 0,
         "definitions": [],
+        "comparison": None,
         "metrics": [],
         "entities": [],
         "dates": [],
@@ -380,30 +475,57 @@ def polish_text_locally(text: str) -> Dict[str, Any]:
     }
 
 def compose_qa_answer(bundle: Dict[str, Any], freshness_note: str = "") -> Tuple[str, str]:
+    query = str(bundle.get("query") or bundle.get("title") or "").strip()
     cache_tag = " (cached)" if bundle.get("cache_hit") else ""
     badge = f"`{PIPELINE_TAG}`{cache_tag}"
-    direct = str(bundle.get("direct_answer") or "").strip()
-    facts = _dedupe_strings(list(bundle.get("facts") or []))
+    direct_raw = _clean_snippet_text(str(bundle.get("direct_answer") or ""))
+    raw_facts = list(bundle.get("facts") or [])
+    facts = _filter_quality_facts(raw_facts, query, min_score=0.2) if raw_facts else []
     definitions = list(bundle.get("definitions") or [])
+    comparison = bundle.get("comparison") if isinstance(bundle.get("comparison"), dict) else None
     metrics = list(bundle.get("metrics") or [])
     dates = list(bundle.get("dates") or [])
     entities = _dedupe_strings(list(bundle.get("entities") or []))
     sources = _dedupe_sources(list(bundle.get("sources") or []))
 
-    if not direct and facts:
-        direct = facts[0]
-    polished_direct = polish_text_locally(direct)["polished"] if direct else "No verified facts were returned."
+    if _looks_truncated_or_noisy(direct_raw, query):
+        direct_raw = facts[0] if facts else ""
 
+    if not direct_raw and not facts and not definitions and not (comparison and comparison.get("rows")):
+        unverified = (
+            f"I couldn't verify clean, reliable facts for **\"{query}\"** from the retrieved snippets without risking inaccurate or unrelated details."
+        )
+        return f"{badge}\n\n{unverified}", f"I couldn't verify reliable facts for {query} right now, Boss."
+
+    polished_direct = polish_text_locally(direct_raw or (facts[0] if facts else ""))["polished"]
     parts: List[str] = [badge, "", f"**Direct Answer:** {polished_direct}"]
 
-    extra_facts = [f for f in facts if f.lower() != direct.lower()][:8]
+    if comparison and comparison.get("rows"):
+        left_h = comparison.get("left") or "Option A"
+        right_h = comparison.get("right") or "Option B"
+        parts.append("")
+        parts.append(f"### {left_h} vs {right_h}")
+        parts.append(f"| Aspect | {left_h} | {right_h} |")
+        parts.append("| --- | --- | --- |")
+        for row in comparison["rows"][:6]:
+            parts.append(f"| {row.get('aspect', '')} | {row.get('left', '')} | {row.get('right', '')} |")
+    elif definitions and _extract_comparison_pair(query) and len(definitions) >= 2:
+        d1, d2 = definitions[0], definitions[1]
+        parts.append("")
+        parts.append(f"### {d1['term']} vs {d2['term']}")
+        parts.append(f"| Term | Key Definition |")
+        parts.append("| --- | --- |")
+        parts.append(f"| **{d1['term']}** | {polish_text_locally(d1['definition'])['polished']} |")
+        parts.append(f"| **{d2['term']}** | {polish_text_locally(d2['definition'])['polished']} |")
+
+    extra_facts = [f for f in facts if f.lower() != direct_raw.lower()][: (3 if comparison else 6)]
     if extra_facts:
         parts.append("")
         parts.append("### Key Points")
         for f in extra_facts:
             parts.append(f"- {polish_text_locally(f)['polished']}")
 
-    if definitions:
+    if definitions and not (comparison and comparison.get("rows")):
         parts.append("")
         parts.append("### Definitions")
         for d in definitions[:6]:
@@ -425,7 +547,7 @@ def compose_qa_answer(bundle: Dict[str, Any], freshness_note: str = "") -> Tuple
 
     if entities:
         parts.append("")
-        parts.append(f"**Entities:** {', '.join(entities[:12])}")
+        parts.append(f"**Entities:** {', '.join(entities[:10])}")
 
     if sources:
         parts.append("")
@@ -660,39 +782,61 @@ def compose_meet_answer(
     *,
     ocr_context: str = "",
 ) -> Dict[str, Any]:
-    direct = str(bundle.get("direct_answer") or "").strip()
-    facts = _dedupe_strings(list(bundle.get("facts") or []))
+    direct_raw = _clean_snippet_text(str(bundle.get("direct_answer") or ""))
+    facts = _filter_quality_facts(list(bundle.get("facts") or []), question, min_score=0.2)
     definitions = list(bundle.get("definitions") or [])
-    if not direct and facts:
-        direct = re.sub(r"^\[Wikipedia[^\]]*\]\s*", "", facts[0]).strip()
-    direct_clean = polish_text_locally(direct or "No quick verified answer found.")["polished"]
+    comparison = bundle.get("comparison") if isinstance(bundle.get("comparison"), dict) else None
+
+    if _looks_truncated_or_noisy(direct_raw, question):
+        direct_raw = facts[0] if facts else ""
+    if not direct_raw and definitions:
+        direct_raw = f"{definitions[0]['term']}: {definitions[0]['definition']}"
+    direct_clean = polish_text_locally(direct_raw or f"Could not verify clean facts for '{question}'.")["polished"]
 
     bullets: List[str] = []
-    for f in facts:
-        f_clean = re.sub(r"^\[(?:Wikipedia|News)[^\]]*\]\s*", "", f).strip()
-        if not f_clean or f_clean.lower() == direct.lower():
-            continue
-        bullets.append(polish_text_locally(f_clean[:180])["polished"])
-        if len(bullets) >= 4:
-            break
-    if len(bullets) < 2 and definitions:
+    if comparison and comparison.get("rows"):
+        for r in comparison["rows"][:3]:
+            bullets.append(f"{r.get('aspect', 'Point')}: {r.get('left', '')} vs {r.get('right', '')}"[:160])
+    if len(bullets) < 3:
+        for f in facts:
+            if f.lower() == direct_raw.lower():
+                continue
+            bullets.append(polish_text_locally(f[:160])["polished"])
+            if len(bullets) >= 3:
+                break
+    if len(bullets) < 3 and definitions:
         for d in definitions:
-            bullets.append(f"{d['term']}: {d['definition']}"[:180])
-            if len(bullets) >= 4:
+            line = f"{d['term']}: {d['definition']}"[:160]
+            if line not in bullets:
+                bullets.append(line)
+            if len(bullets) >= 3:
                 break
 
     ctx_snippet = ""
     if ocr_context and ocr_context.strip():
         ctx_lines = [ln.strip() for ln in ocr_context.splitlines() if len(ln.strip()) >= 6]
-        ctx_snippet = " | ".join(ctx_lines[:2])[:180]
+        ctx_snippet = " | ".join(ctx_lines[:2])[:150]
 
-    sources = _dedupe_sources(list(bundle.get("sources") or []))[:3]
+    if comparison and comparison.get("rows"):
+        tbl_lines = [
+            f"| Feature | {comparison.get('left') or 'Option A'} | {comparison.get('right') or 'Option B'} |",
+            "| --- | --- | --- |",
+        ]
+        for r in comparison["rows"][:8]:
+            tbl_lines.append(f"| {r.get('aspect', 'Feature')} | {r.get('left', '')} | {r.get('right', '')} |")
+        full_parts = [direct_clean] + [""] + tbl_lines
+        if bullets:
+            full_parts.extend(["", *[f"- {b}" for b in bullets[:3]]])
+        full_text_str = "\n".join(full_parts)
+    else:
+        full_text_str = "\n".join([direct_clean] + ([""] + [f"- {b}" for b in bullets[:3]] if bullets else []))
+
     return {
         "question": (question or "").strip(),
-        "direct_answer": direct_clean[:260],
-        "bullets": bullets[:4],
+        "direct_answer": direct_clean[:220],
+        "full_text": full_text_str,
+        "bullets": bullets[:3],
         "visual_context": ctx_snippet,
-        "sources": sources,
         "pipeline_tag": PIPELINE_TAG,
         "cache_hit": bool(bundle.get("cache_hit")),
         "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),

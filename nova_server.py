@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from meet_listener import MeetListener
+from meet_overlay import MeetOverlay
 
 _WS_CLOSE_LIST: List[type] = [WebSocketDisconnect, RuntimeError, ConnectionResetError, BrokenPipeError, OSError]
 try:
@@ -188,8 +189,12 @@ class NovaRuntime:
         capture_controller.bind_audio_context(self.audio, self.wake)
         music_engine.bind_pa_lock(self.audio._pa_lock)
         self.meet = MeetListener(on_question=self._on_meet_question)
+        self.meet_overlay = MeetOverlay(on_exit=lambda: self.set_meet_mode(False))
         self._meet_mode = False
+        self._pre_meet_mini_mode = False
+        self._meet_clickthrough = False
         self._ws_clients: Set[WebSocket] = set()
+        event_bus.subscribe(self._relay_meet_event_to_overlay)
         self._ws_lock = threading.Lock()
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
         self._shutdown_lock = threading.Lock()
@@ -278,22 +283,23 @@ class NovaRuntime:
             pass
         return 0
 
-    def _compute_mini_rect(self, mini_sz: int = 152, margin: int = 20) -> Tuple[int, int, int, int]:
+    def _compute_mini_rect(self, mini_w: int = 152, mini_h: Optional[int] = None, margin: int = 20) -> Tuple[int, int, int, int]:
+        h_val = int(mini_h if mini_h is not None else mini_w)
         if sys.platform != "win32":
-            return (1100, 560, mini_sz, mini_sz)
+            return (1100, 560, int(mini_w), h_val)
         try:
             import ctypes
             from ctypes import wintypes
 
             wa = wintypes.RECT()
             ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0)
-            tx = max(wa.left + 8, wa.right - mini_sz - margin)
-            ty = max(wa.top + 8, wa.bottom - mini_sz - margin)
-            return (int(tx), int(ty), int(mini_sz), int(mini_sz))
+            tx = max(wa.left + 8, wa.right - int(mini_w) - margin)
+            ty = max(wa.top + 8, wa.bottom - h_val - margin)
+            return (int(tx), int(ty), int(mini_w), h_val)
         except Exception:
-            return (1100, 560, mini_sz, mini_sz)
+            return (1100, 560, int(mini_w), h_val)
 
-    def set_mini_mode(self, enabled: bool) -> Dict[str, Any]:
+    def set_mini_mode(self, enabled: bool, width: int = 152, height: Optional[int] = None) -> Dict[str, Any]:
         want = bool(enabled)
         applied_rect: Tuple[int, int, int, int] = (0, 0, 0, 0)
         method_used = "none"
@@ -301,7 +307,7 @@ class NovaRuntime:
             self._mini_mode = want
             win = self._webview_window
             native = getattr(win, "native", None) if win is not None else None
-            tx, ty, mini_w, mini_h = self._compute_mini_rect(152, 20)
+            tx, ty, mini_w, mini_h = self._compute_mini_rect(width, height, 20)
 
             winforms_ok = False
             if native is not None and sys.platform == "win32":
@@ -473,6 +479,13 @@ class NovaRuntime:
                 event_bus.log("WARNING", "nova_server", "Startup greeting TTS failed", exc)
         return msg
 
+    def _relay_meet_event_to_overlay(self, ev: Dict[str, Any]) -> None:
+        ev_type = ev.get("type")
+        if ev_type == "meet_question" and self._meet_mode:
+            self.meet_overlay.update_question(str(ev.get("question") or ""))
+        elif ev_type == "meet_answer" and self._meet_mode:
+            self.meet_overlay.update_answer(ev)
+
     def _on_meet_question(self, question: str, reason: str) -> None:
         if not self._meet_mode:
             return
@@ -480,24 +493,42 @@ class NovaRuntime:
         if res.get("ok") and res.get("answer"):
             self.meet.record_answer(res["answer"])
 
+    def set_meet_clickthrough(self, enabled: bool) -> Dict[str, Any]:
+        want = bool(enabled)
+        self._meet_clickthrough = want
+        ov_st = self.meet_overlay.set_clickthrough(want)
+        event_bus.emit("meet_state", {**self.meet.get_status(), "overlay": bool(self._meet_mode), "overlay_native": True, "overlay_status": ov_st, "clickthrough": self._meet_clickthrough})
+        return {"ok": True, "clickthrough": self._meet_clickthrough, "overlay_status": ov_st}
+
     def set_meet_mode(self, enabled: bool) -> Dict[str, Any]:
         want = bool(enabled)
-        self._meet_mode = want
         if want:
+            if not self._meet_mode:
+                self._pre_meet_mini_mode = bool(self._mini_mode)
+            self._meet_mode = True
             self.audio.set_silent_mode(True)
             st = self.meet.start()
             if not st.get("ok"):
                 self._meet_mode = False
                 self.audio.set_silent_mode(False)
                 return st
+            self.set_mini_mode(True)
+            ov_st = self.meet_overlay.show()
             event_bus.set_state("listening", "MEET (SILENT)")
-            event_bus.log("INFO", "nova_server", "Meet co-pilot mode ENABLED (TTS suppressed).")
-            return {"ok": True, **st, "silent": True}
+            event_bus.emit("meet_state", {**st, "active": True, "silent": True, "overlay": True, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": self._meet_clickthrough})
+            event_bus.log("INFO", "nova_server", "Meet co-pilot mode ENABLED (Mini Mode + native overlay, TTS suppressed).")
+            return {"ok": True, **st, "active": True, "silent": True, "overlay": True, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": self._meet_clickthrough}
+
+        self._meet_mode = False
+        self._meet_clickthrough = False
+        ov_st = self.meet_overlay.hide()
         st = self.meet.stop()
         self.audio.set_silent_mode(False)
+        self.set_mini_mode(self._pre_meet_mini_mode)
         event_bus.set_state("idle", "Standing by")
-        event_bus.log("INFO", "nova_server", "Meet co-pilot mode DISABLED (TTS restored).")
-        return {"ok": True, **st, "silent": False}
+        event_bus.emit("meet_state", {**st, "active": False, "silent": False, "overlay": False, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": False})
+        event_bus.log("INFO", "nova_server", "Meet co-pilot mode DISABLED (overlay hidden, TTS restored).")
+        return {"ok": True, **st, "active": False, "silent": False, "overlay": False, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": False}
 
     def start_background(self, enable_wake: bool = True) -> None:
         if self._started:
@@ -595,6 +626,41 @@ class NovaRuntime:
             self._recent_requests[key] = now
         return False
 
+    def _push_meet_result_to_overlay(self, question: str, result: Dict[str, Any]) -> None:
+        if not self._meet_mode:
+            return
+        md_raw = str(result.get("full_markdown") or result.get("reply") or "").strip()
+        md_clean = re.sub(r"`?\[RESEARCH\s*->\s*LOCAL\s*COMPOSE\]`?\s*(?:\(cached\))?", "", md_raw, flags=re.IGNORECASE)
+        md_clean = re.sub(r"\n*\*Freshness note:[\s\S]*?\*\s*$", "", md_clean, flags=re.IGNORECASE)
+        md_clean = re.sub(r"\n*###\s+Sources\s*\n[\s\S]*$", "", md_clean, flags=re.IGNORECASE)
+        md_clean = md_clean.strip()
+        plain_lines = []
+        for ln in md_clean.splitlines():
+            s = ln.rstrip()
+            if s.startswith("### "):
+                plain_lines.append(s[4:].strip().upper())
+            elif s.startswith("## "):
+                plain_lines.append(s[3:].strip().upper())
+            elif s.startswith("# "):
+                plain_lines.append(s[2:].strip().upper())
+            else:
+                plain_lines.append(re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
+        full_text = re.sub(r"\n{3,}", "\n\n", "\n".join(plain_lines)).strip()
+        bullets = [ln.lstrip("-*• ").strip() for ln in md_clean.splitlines() if re.match(r"^\s*[-*•]\s+", ln)]
+        spoken = str(result.get("spoken_summary") or "").strip()
+        direct = full_text.splitlines()[0] if full_text else (spoken or "Done.")
+        entry = {
+            "question": question,
+            "direct_answer": direct,
+            "full_text": full_text or spoken,
+            "bullets": bullets,
+            "visual_context": "",
+            "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
+            "silent": True,
+        }
+        self.meet.record_answer(entry)
+        event_bus.emit("meet_answer", entry)
+
     def _on_voice_command(self, text: str, source: str) -> None:
         if self._is_duplicate_request(text):
             event_bus.log("INFO", "nova_server", f"Ignored duplicate voice transcript: '{text}'")
@@ -611,7 +677,11 @@ class NovaRuntime:
         self.wake.touch_session(reason=source)
 
         def _worker() -> None:
-            result = self.agent.process_message(text, source=source, speak_reply=True)
+            if self._meet_mode:
+                event_bus.emit("meet_question", {"question": text, "reason": source})
+            result = self.agent.process_message(text, source=source, speak_reply=not self._meet_mode)
+            if self._meet_mode and result.get("ok"):
+                self._push_meet_result_to_overlay(text, result)
             if result.get("sleep"):
                 self.wake.sleep_session(reason="stop_listening")
             elif result.get("exit"):
@@ -626,7 +696,11 @@ class NovaRuntime:
         is_sleep = match_sleep_phrase(text)
         if not is_sleep:
             self.wake.touch_session(reason="chat")
-        result = self.agent.process_message(text, source="chat", speak_reply=speak, attachment_ids=att_ids or None)
+        if self._meet_mode:
+            event_bus.emit("meet_question", {"question": text, "reason": "chat"})
+        result = self.agent.process_message(text, source="chat", speak_reply=(speak and not self._meet_mode), attachment_ids=att_ids or None)
+        if self._meet_mode and result.get("ok"):
+            self._push_meet_result_to_overlay(text, result)
         if is_sleep or result.get("sleep"):
             self.wake.sleep_session(reason="stop_listening")
         elif result.get("exit"):
@@ -808,6 +882,9 @@ class NovaRuntime:
         try:
             if hasattr(self, "meet"):
                 self.meet.stop()
+            if hasattr(self, "meet_overlay"):
+                self.meet_overlay.destroy()
+            event_bus.unsubscribe(self._relay_meet_event_to_overlay)
         except Exception as exc:
             print(f"[SHUTDOWN] meet stop error: {exc}")
 
@@ -1219,11 +1296,15 @@ class MeetToggleRequest(BaseModel):
 @app.get("/api/meet/status")
 async def api_meet_status():
     rt = get_runtime()
-    return {"ok": True, **rt.meet.get_status(), "answers": rt.meet.get_answers()}
+    return {"ok": True, **rt.meet.get_status(), "overlay": bool(rt._meet_mode), "overlay_status": rt.meet_overlay.get_status(), "clickthrough": bool(rt._meet_clickthrough), "answers": rt.meet.get_answers()}
 
 @app.post("/api/meet/toggle")
 async def api_meet_toggle(req: MeetToggleRequest):
     return get_runtime().set_meet_mode(req.enabled)
+
+@app.post("/api/meet/clickthrough")
+async def api_meet_clickthrough(req: MeetToggleRequest):
+    return get_runtime().set_meet_clickthrough(req.enabled)
 
 @app.post("/api/meet/clear")
 async def api_meet_clear():
@@ -1262,7 +1343,7 @@ async def websocket_endpoint(ws: WebSocket):
         snap["active_uploads"] = rt.agent.get_active_uploads_meta()
         snap["mini_mode"] = bool(rt._mini_mode)
         snap["watch"] = screen_watcher.get_status()
-        snap["meet"] = {**rt.meet.get_status(), "answers": rt.meet.get_answers()}
+        snap["meet"] = {**rt.meet.get_status(), "overlay": bool(rt._meet_mode), "overlay_native": True, "overlay_status": rt.meet_overlay.get_status(), "clickthrough": bool(rt._meet_clickthrough), "answers": rt.meet.get_answers()}
         if not await _safe_ws_send_text(ws, json.dumps(snap, default=str)):
             return
 

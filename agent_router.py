@@ -3143,17 +3143,19 @@ class AgentRouter:
             f"Today's date is {now_str}.\n"
             "ROLE: STRICT RESEARCH RETRIEVAL ONLY.\n"
             "Do NOT draft essays, narratives, long paragraphs, or final prose documents.\n"
-            "Return ONLY structured JSON inside ```json ... ``` with factual knowledge gathered for the query:\n"
-            '{"title": "Short Title", "direct_answer": "1 concise factual sentence", '
-            '"facts": ["short atomic fact 1", "short atomic fact 2"], '
-            '"definitions": [{"term": "...", "definition": "concise definition"}], '
+            "Return ONLY structured JSON inside ```json ... ``` with clean, complete, accurate factual knowledge (no truncated fragments, no unrelated trivia):\n"
+            '{"title": "Short Title", "direct_answer": "1 concise complete factual sentence", '
+            '"facts": ["short complete atomic fact 1", "short complete atomic fact 2"], '
+            '"definitions": [{"term": "...", "definition": "concise complete definition"}], '
+            '"comparison": {"left": "Term A", "right": "Term B", "rows": [{"aspect": "Key Aspect", "left": "...", "right": "..."}]}, '
             '"metrics": [{"label": "...", "value": "...", "context": "..."}], '
             '"entities": ["Entity1", "Entity2"], '
             '"dates": [{"date": "YYYY or date", "event": "..."}], '
             '"sections": [{"heading": "...", "bullets": ["..."], "callout": "...", "table": {"headers": ["..."], "rows": [["..."]]}}], '
             '"sources": [{"title": "...", "url": "...", "date": "..."}]}\n'
+            'Only populate "comparison" when comparing two concepts (e.g. X vs Y / difference between X and Y); otherwise set it to null.\n'
             f"{sec_schema}\n"
-            "Use English/Roman script only.\n"
+            "Use clean, standard English only (never Devanagari, never mix Hinglish inside answers or comparison tables).\n"
             f"Query: {query}"
         )
 
@@ -3195,14 +3197,15 @@ class AgentRouter:
         if self._is_request_stale(req_id, cancel_evt):
             return {"cancelled": True}
         web_lines = self._fetch_live_web_context(query)
-        has_wiki = any(str(w).startswith("[Wikipedia") for w in web_lines)
-        if web_lines and not doc_mode and (has_wiki or self._needs_live_grounding(query)):
+        if web_lines and not doc_mode and self._needs_live_grounding(query):
             bundle = build_bundle_from_snippets(query, web_lines, retrieval_source="live_web_rss")
-            research_cache.set(cache_key, bundle)
-            self._record_tool("live_web_search", "ok", f"{len(bundle.get('facts', []))} live fact snippet(s)")
-            return bundle
+            if not bundle.get("quality_low"):
+                research_cache.set(cache_key, bundle)
+                self._record_tool("live_web_search", "ok", f"{len(bundle.get('facts', []))} live fact snippet(s)")
+                return bundle
 
-        snippet_ctx = ("\n\nLive Web Context:\n" + "\n".join(f"- {w}" for w in web_lines)) if web_lines else ""
+        filtered_ctx = [w for w in web_lines if not str(w).startswith("[News ")][:4] if not self._needs_live_grounding(query) else web_lines[:6]
+        snippet_ctx = ("\n\nReference Snippets (verify relevance strictly, ignore noise):\n" + "\n".join(f"- {w}" for w in filtered_ctx)) if filtered_ctx else ""
         raw_txt, src_model = self._gemini_text(
             research_prompt + snippet_ctx,
             max_tokens=6144 if doc_mode else 3072,
@@ -3244,12 +3247,22 @@ class AgentRouter:
             except Exception as exc:
                 event_bus.log("INFO", "meet_copilot", f"Visual OCR capture skipped: {exc}")
 
-        query_for_research = f"{q}\nScreen context: {ocr_txt[:350]}" if ocr_txt else q
+        query_for_research = f"{q}\nAnswer strictly in clean professional English only (never mix Hinglish inside answers or comparison tables)."
+        if ocr_txt:
+            query_for_research += f"\nScreen context: {ocr_txt[:350]}"
         try:
-            bundle = self._retrieve_research_bundle(query_for_research, use_grounding=True, doc_mode=False)
+            wants_detailed = bool(re.search(r"\b(?:\d+\s*-?\s*lines?|detailed|in\s+detail|long\s+answer|comprehensive|full\s+answer|step\s+by\s+step|points)\b", q, re.IGNORECASE))
+            bundle = self._retrieve_research_bundle(query_for_research, use_grounding=True, doc_mode=wants_detailed)
             if bundle.get("cancelled"):
                 return {"ok": False, "cancelled": True}
             entry = compose_meet_answer(bundle, q, ocr_context=ocr_txt)
+            if wants_detailed:
+                full_md, _ = compose_qa_answer(bundle)
+                cleaned = re.sub(r"`?\[RESEARCH\s*->\s*LOCAL\s*COMPOSE\]`?\s*(?:\(cached\))?", "", full_md, flags=re.IGNORECASE)
+                cleaned = re.sub(r"\n*###\s+Sources\s*\n[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned).strip()
+                entry["full_text"] = cleaned
+                entry["bullets"] = [ln.lstrip("-*• ").strip() for ln in cleaned.splitlines() if re.match(r"^\s*[-*•]\s+", ln)]
         except Exception as exc:
             event_bus.log("WARNING", "meet_copilot", f"Meet research failed: {exc}")
             entry = {

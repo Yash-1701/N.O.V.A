@@ -339,7 +339,13 @@
   }
 
   function renderRichText(container, rawText) {
-    const text = String(rawText || '');
+    let text = String(rawText || '');
+    let sourcesBlock = '';
+    const srcMatch = text.match(/\n?###\s+Sources\s*\n([\s\S]*?)(?=\n\*Freshness note:|\n###\s+|$)/i);
+    if (srcMatch) {
+      sourcesBlock = srcMatch[1].trim();
+      text = text.replace(srcMatch[0], '\n');
+    }
 
     const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
     let last = 0;
@@ -462,6 +468,18 @@
     }
     if (last < text.length) {
       renderProseAndTables(container, text.slice(last));
+    }
+    if (sourcesBlock) {
+      const lines = sourcesBlock.split('\n').filter((l) => l.trim());
+      if (lines.length) {
+        const det = document.createElement('details');
+        det.className = 'sources-details';
+        const sum = document.createElement('summary');
+        sum.textContent = `Sources (${lines.length})`;
+        det.appendChild(sum);
+        renderProseAndTables(det, sourcesBlock);
+        container.appendChild(det);
+      }
     }
   }
 
@@ -1378,15 +1396,28 @@
   }
 
   let _meetActive = false;
+  let _meetClickThrough = false;
 
   function applyMeetStatus(info) {
     if (!info) return;
     _meetActive = Boolean(info.active);
+    if (typeof info.clickthrough !== 'undefined') _meetClickThrough = Boolean(info.clickthrough);
     const btnMeet = document.getElementById('btn-meet-mode');
     const btnMiniMeet = document.getElementById('btn-mini-meet');
     const pillMeet = document.getElementById('pill-meet');
     const panel = document.getElementById('meet-panel');
     const list = document.getElementById('meet-answers-list');
+    const ov = document.getElementById('meet-overlay');
+    const btnCt = document.getElementById('btn-overlay-ct');
+
+    const useWebOverlay = Boolean(info.overlay && info.overlay_native === false);
+    document.body.classList.toggle('meet-overlay-on', useWebOverlay);
+    if (ov) ov.hidden = !useWebOverlay;
+    if (btnCt) {
+      btnCt.setAttribute('aria-pressed', _meetClickThrough ? 'true' : 'false');
+      btnCt.classList.toggle('is-active', _meetClickThrough);
+    }
+
     if (btnMeet) {
       btnMeet.setAttribute('aria-pressed', _meetActive ? 'true' : 'false');
       btnMeet.classList.toggle('is-active', _meetActive);
@@ -1403,6 +1434,20 @@
 
   function appendMeetAnswer(ans) {
     if (!ans || !ans.question) return;
+    const ovQ = document.getElementById('overlay-q');
+    const ovD = document.getElementById('overlay-direct');
+    const ovB = document.getElementById('overlay-bullets');
+    if (ovQ) ovQ.textContent = `Q: ${ans.question}`;
+    if (ovD) ovD.textContent = ans.direct_answer || '';
+    if (ovB) {
+      ovB.textContent = '';
+      (Array.isArray(ans.bullets) ? ans.bullets.slice(0, 3) : []).forEach((b) => {
+        const li = document.createElement('li');
+        li.textContent = b;
+        ovB.appendChild(li);
+      });
+    }
+
     const panel = document.getElementById('meet-panel');
     const list = document.getElementById('meet-answers-list');
     if (!list) return;
@@ -1421,7 +1466,7 @@
     if (Array.isArray(ans.bullets) && ans.bullets.length) {
       const ul = document.createElement('ul');
       ul.className = 'meet-bullets';
-      ans.bullets.slice(0, 4).forEach((b) => {
+      ans.bullets.slice(0, 3).forEach((b) => {
         const li = document.createElement('li');
         li.textContent = b;
         ul.appendChild(li);
@@ -1456,6 +1501,27 @@
   if (btnMeetModeEl) btnMeetModeEl.addEventListener('click', toggleMeetMode);
   const btnMiniMeetEl = document.getElementById('btn-mini-meet');
   if (btnMiniMeetEl) btnMiniMeetEl.addEventListener('click', toggleMeetMode);
+  const btnOverlayExitEl = document.getElementById('btn-overlay-exit');
+  if (btnOverlayExitEl) btnOverlayExitEl.addEventListener('click', () => { if (_meetActive) toggleMeetMode(); });
+  const btnOverlayCtEl = document.getElementById('btn-overlay-ct');
+  if (btnOverlayCtEl) {
+    btnOverlayCtEl.addEventListener('click', () => {
+      fetch('/api/meet/clickthrough', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !_meetClickThrough }),
+      })
+        .then((r) => r.json())
+        .then((d) => {
+          if (d && typeof d.clickthrough !== 'undefined') {
+            _meetClickThrough = Boolean(d.clickthrough);
+            btnOverlayCtEl.setAttribute('aria-pressed', _meetClickThrough ? 'true' : 'false');
+            btnOverlayCtEl.classList.toggle('is-active', _meetClickThrough);
+          }
+        })
+        .catch(() => {});
+    });
+  }
   const btnMeetClearEl = document.getElementById('btn-meet-clear');
   if (btnMeetClearEl) {
     btnMeetClearEl.addEventListener('click', () => {

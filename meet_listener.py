@@ -103,10 +103,11 @@ class MeetListener:
         on_question: Optional[Callable[[str, str], None]] = None,
         *,
         silence_sec: float = 1.15,
-        min_speech_sec: float = 0.75,
+        min_speech_sec: float = 0.65,
         max_turn_sec: float = 16.0,
-        rms_threshold: float = 0.014,
+        rms_threshold: float = 0.008,
         dedup_window_sec: float = 45.0,
+        enable_mic_fallback: bool = True,
     ) -> None:
         self._on_question = on_question
         self._silence_sec = silence_sec
@@ -114,12 +115,17 @@ class MeetListener:
         self._max_turn_sec = max_turn_sec
         self._rms_threshold = rms_threshold
         self._dedup_window_sec = dedup_window_sec
+        self._enable_mic_fallback = enable_mic_fallback
         self._lock = threading.RLock()
+        self._pa_lock = threading.RLock()
+        self._pa: Any = None
         self._stop_event = threading.Event()
         self._active = False
         self._thread: Optional[threading.Thread] = None
+        self._mic_thread: Optional[threading.Thread] = None
         self._worker: Optional[threading.Thread] = None
-        self._segment_queue: "queue.Queue[Optional[Tuple[bytes, int, int]]]" = queue.Queue(maxsize=12)
+        self._last_loopback_voice_ts: float = 0.0
+        self._segment_queue: "queue.Queue[Optional[Tuple[bytes, int, int, str]]]" = queue.Queue(maxsize=16)
         self._recent_questions: Deque[Tuple[float, str]] = deque(maxlen=25)
         self._device_name: str = ""
         self._last_error: str = ""
@@ -177,6 +183,7 @@ class MeetListener:
             return {"accepted": False, "reason": reason, "text": clean}
         if self._is_duplicate(clean):
             return {"accepted": False, "reason": "duplicate", "text": clean}
+        event_bus.emit("meet_question", {"question": clean, "reason": reason})
         if self._on_question is not None:
             threading.Thread(target=self._on_question, args=(clean, reason), daemon=True).start()
         return {"accepted": True, "reason": reason, "text": clean}
@@ -198,6 +205,19 @@ class MeetListener:
                 break
         return ""
 
+    def _check_output_muted(self) -> None:
+        try:
+            from pycaw.pycaw import AudioUtilities
+
+            speakers = AudioUtilities.GetSpeakers()
+            if speakers is None:
+                return
+            vol = getattr(speakers, "EndpointVolume", None)
+            if vol is not None and bool(vol.GetMute()):
+                event_bus.log("WARNING", "meet_listener", "Windows output audio is MUTED — loopback will receive silence until unmuted.")
+        except Exception:
+            pass
+
     def _segment_worker(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -206,14 +226,92 @@ class MeetListener:
                 continue
             if item is None:
                 break
-            raw_bytes, channels, rate = item
+            raw_bytes, channels, rate, src_tag = item
             try:
                 text = self._transcribe_pcm(raw_bytes, channels, rate)
                 if text:
-                    event_bus.log("INFO", "meet_listener", f"Heard: {text[:120]}")
+                    event_bus.log("INFO", "meet_listener", f'Heard: "{text[:140]}" ({src_tag})')
                     self.process_transcript_text(text)
             except Exception as exc:
                 event_bus.log("WARNING", "meet_listener", f"Segment error: {exc}")
+
+    def _pick_default_mic_device(self, pa: Any) -> Optional[Dict[str, Any]]:
+        try:
+            dev = pa.get_default_input_device_info()
+            if dev and int(dev.get("maxInputChannels") or 0) > 0:
+                return dev
+        except Exception:
+            pass
+        return None
+
+    def _mic_loop(self) -> None:
+        stream = None
+        try:
+            with self._pa_lock:
+                pa = self._pa
+                if pa is None:
+                    return
+                dev = self._pick_default_mic_device(pa)
+                if dev is None:
+                    event_bus.log("WARNING", "meet_listener", "No default microphone available for Meet fallback.")
+                    return
+                mic_name = str(dev.get("name") or "Default Microphone")
+                rate = int(dev.get("defaultSampleRate") or 16000)
+                channels = max(1, min(2, int(dev.get("maxInputChannels") or 1)))
+                chunk_frames = max(512, int(rate * 0.1))
+                stream = pa.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=rate,
+                    input=True,
+                    input_device_index=int(dev["index"]),
+                    frames_per_buffer=chunk_frames,
+                )
+            event_bus.log("INFO", "meet_listener", f"Audio source: {mic_name} (mic fallback)")
+            buf: List[bytes] = []
+            speaking = False
+            speech_start = 0.0
+            last_voice = 0.0
+            while not self._stop_event.is_set():
+                try:
+                    data = stream.read(chunk_frames, exception_on_overflow=False)
+                except Exception:
+                    if self._stop_event.is_set():
+                        break
+                    time.sleep(0.25)
+                    continue
+                now = time.time()
+                if now - self._last_loopback_voice_ts < 2.0:
+                    buf = []
+                    speaking = False
+                    continue
+                rms = _pcm_rms_norm(data)
+                if rms >= max(0.012, self._rms_threshold):
+                    if not speaking:
+                        speaking = True
+                        speech_start = now
+                        buf = []
+                    last_voice = now
+                    buf.append(data)
+                elif speaking:
+                    buf.append(data)
+                if speaking and ((now - last_voice) >= self._silence_sec or (now - speech_start) >= self._max_turn_sec):
+                    if (now - speech_start) >= self._min_speech_sec and buf:
+                        try:
+                            self._segment_queue.put_nowait((b"".join(buf), channels, rate, "mic"))
+                        except queue.Full:
+                            pass
+                    buf = []
+                    speaking = False
+        except Exception as exc:
+            event_bus.log("WARNING", "meet_listener", f"Mic fallback note: {exc}")
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
 
     def _pick_loopback_device(self, pa: Any) -> Optional[Dict[str, Any]]:
         try:
@@ -231,36 +329,38 @@ class MeetListener:
         return loops[0]
 
     def _capture_loop(self) -> None:
-        pa = pyaudio.PyAudio()
         stream = None
         try:
-            dev = self._pick_loopback_device(pa)
-            if dev is None:
-                msg = "No Windows WASAPI loopback audio device exposed on this system."
+            with self._pa_lock:
+                pa = self._pa
+                if pa is None:
+                    return
+                dev = self._pick_loopback_device(pa)
+                if dev is None:
+                    msg = "No Windows WASAPI loopback audio device exposed; relying on microphone fallback."
+                    with self._lock:
+                        self._last_error = msg
+                    event_bus.log("WARNING", "meet_listener", msg)
+                    event_bus.emit("meet_state", self.get_status())
+                    return
+
+                rate = int(dev.get("defaultSampleRate") or 48000)
+                channels = max(1, int(dev.get("maxInputChannels") or 2))
+                chunk_frames = max(512, int(rate * 0.1))
                 with self._lock:
-                    self._last_error = msg
-                    self._active = False
-                event_bus.log("ERROR", "meet_listener", msg)
-                event_bus.emit("meet_state", self.get_status())
-                return
-
-            rate = int(dev.get("defaultSampleRate") or 48000)
-            channels = max(1, int(dev.get("maxInputChannels") or 2))
-            chunk_frames = max(512, int(rate * 0.1))
-            with self._lock:
-                self._device_name = str(dev.get("name") or "WASAPI Loopback")
-                self._last_error = ""
-            event_bus.log("INFO", "meet_listener", f"Meet loopback online: {self._device_name} ({rate}Hz, {channels}ch)")
+                    self._device_name = str(dev.get("name") or "WASAPI Loopback")
+                    self._last_error = ""
+                stream = pa.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=rate,
+                    input=True,
+                    input_device_index=int(dev["index"]),
+                    frames_per_buffer=chunk_frames,
+                )
+            self._check_output_muted()
+            event_bus.log("INFO", "meet_listener", f"Audio source: {self._device_name}")
             event_bus.emit("meet_state", self.get_status())
-
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=channels,
-                rate=rate,
-                input=True,
-                input_device_index=int(dev["index"]),
-                frames_per_buffer=chunk_frames,
-            )
 
             buf: List[bytes] = []
             speaking = False
@@ -287,6 +387,7 @@ class MeetListener:
                         speech_start = now
                         buf = []
                     last_voice = now
+                    self._last_loopback_voice_ts = now
                     buf.append(data)
                 elif speaking:
                     buf.append(data)
@@ -298,7 +399,7 @@ class MeetListener:
                         if dur >= self._min_speech_sec and buf:
                             raw_turn = b"".join(buf)
                             try:
-                                self._segment_queue.put_nowait((raw_turn, channels, rate))
+                                self._segment_queue.put_nowait((raw_turn, channels, rate, "loopback"))
                             except queue.Full:
                                 pass
                         buf = []
@@ -306,7 +407,6 @@ class MeetListener:
         except Exception as exc:
             with self._lock:
                 self._last_error = f"{type(exc).__name__}: {exc}"
-                self._active = False
             event_bus.log("ERROR", "meet_listener", f"Meet loopback failed: {exc}", exc)
             event_bus.emit("meet_state", self.get_status())
         finally:
@@ -316,13 +416,6 @@ class MeetListener:
                     stream.close()
                 except Exception:
                     pass
-            try:
-                pa.terminate()
-            except Exception:
-                pass
-            with self._lock:
-                self._active = False
-            event_bus.emit("meet_state", self.get_status())
 
     def start(self) -> Dict[str, Any]:
         with self._lock:
@@ -336,6 +429,8 @@ class MeetListener:
             self._stop_event.clear()
             self._active = True
             self._last_error = ""
+            with self._pa_lock:
+                self._pa = pyaudio.PyAudio()
             while not self._segment_queue.empty():
                 try:
                     self._segment_queue.get_nowait()
@@ -345,6 +440,9 @@ class MeetListener:
             self._thread = threading.Thread(target=self._capture_loop, daemon=True, name="meet-loopback")
             self._worker.start()
             self._thread.start()
+            if self._enable_mic_fallback:
+                self._mic_thread = threading.Thread(target=self._mic_loop, daemon=True, name="meet-mic")
+                self._mic_thread.start()
         event_bus.emit("meet_state", self.get_status())
         return {"ok": True, **self.get_status()}
 
@@ -353,8 +451,10 @@ class MeetListener:
             self._stop_event.set()
             self._active = False
             t_cap = self._thread
+            t_mic = self._mic_thread
             t_wrk = self._worker
             self._thread = None
+            self._mic_thread = None
             self._worker = None
         try:
             self._segment_queue.put_nowait(None)
@@ -362,8 +462,17 @@ class MeetListener:
             pass
         if t_cap is not None and t_cap.is_alive():
             t_cap.join(timeout=1.5)
+        if t_mic is not None and t_mic.is_alive():
+            t_mic.join(timeout=1.2)
         if t_wrk is not None and t_wrk.is_alive():
             t_wrk.join(timeout=1.0)
+        with self._pa_lock:
+            if self._pa is not None:
+                try:
+                    self._pa.terminate()
+                except Exception:
+                    pass
+                self._pa = None
         while not self._segment_queue.empty():
             try:
                 self._segment_queue.get_nowait()
