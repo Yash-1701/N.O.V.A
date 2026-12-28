@@ -44,6 +44,7 @@ from local_composer import (
     research_cache,
 )
 from interactive_skills import skill_router
+from mail_assistant import mail_assistant
 from media_controller import media_controller
 from media_router import open_media as route_open_media
 from media_router import parse_media_request, resolve_platform_alias, should_auto_dispatch_media
@@ -1704,7 +1705,208 @@ class AgentRouter:
             "haan karo", "han karo", "haan kar do", "han kar do",
             "confirm karo", "confirm", "yes confirm", "proceed anyway",
             "proceed", "yes proceed", "go ahead anyway", "confirmed",
+            "send it", "yes send", "send now", "send email", "send the reply", "bhej do", "haan bhej do",
         }
+
+    def _is_mail_intent(self, text: str) -> bool:
+        raw = (text or "").strip()
+        low = re.sub(r"\s+", " ", raw.lower()).strip(" .!?")
+        if not low:
+            return False
+        if any(k in low for k in ("volume", "mute", "close", "stop", "remember", "write", "create", "build")):
+            return False
+        if re.match(r"^(?:please\s+)?reply\s+(?:to\s+)?", raw, flags=re.IGNORECASE) and not any(k in low for k in ("repeat", "last reply")):
+            return True
+        is_outlook = bool(re.search(r"\b(?:outlook|hotmail|office\s*365\s*mail)\b", low)) and any(
+            k in low for k in ("open", "check", "read", "show", "important", "unread", "mail", "mails", "email", "emails", "inbox")
+        )
+        is_gmail = bool(re.search(r"\b(?:gmail|my\s+mails?|my\s+emails?|check\s+mails?|check\s+emails?|unread\s+mails?|unread\s+emails?|important\s+mails?|important\s+emails?|inbox|mails?\s+check)\b", low))
+        return is_outlook or is_gmail
+
+    def _parse_cross_device_request(self, text: str) -> Optional[Dict[str, str]]:
+        raw = (text or "").strip()
+        raw_clean = re.sub(r"\s+", " ", raw).strip(" .!?")
+        low = raw_clean.lower()
+        if not low:
+            return None
+
+        target = ""
+        m_tgt = re.search(
+            r"\s+(?:on|in)\s+(?:the\s+|my\s+)?(?P<tgt>both(?:\s+devices)?|laptop\s+and\s+(?:samsung\s+)?tv|(?:samsung\s+)?tv\s+and\s+laptop|laptop|pc|computer|(?:samsung\s+)?tv)\s*$",
+            raw_clean,
+            flags=re.IGNORECASE,
+        )
+        raw_core = raw_clean
+        core = low
+        if m_tgt:
+            raw_tgt = m_tgt.group("tgt").strip().lower()
+            if "both" in raw_tgt or ("laptop" in raw_tgt and "tv" in raw_tgt):
+                target = "both"
+            elif "tv" in raw_tgt:
+                target = "tv"
+            else:
+                target = "laptop"
+            raw_core = raw_clean[: m_tgt.start()].strip()
+            core = raw_core.lower()
+        else:
+            return None
+
+        ott_alt = r"netflix|prime\s+video|amazon\s+prime(?:\s+video)?|prime|youtube|yt|jiohotstar|hotstar|jiocinema|zee5|sonyliv|spotify|apple\s+tv|mx\s+player|plex"
+        m_search = re.match(rf"^(?:please\s+)?(?:search|play|watch|find)\s+(?P<q>.+?)\s+(?:on|in)\s+(?P<app>{ott_alt})$", raw_core, flags=re.IGNORECASE)
+        if m_search:
+            return {
+                "action": "search",
+                "app": m_search.group("app").strip().lower(),
+                "query": m_search.group("q").strip(" .!?\"'"),
+                "target": target,
+            }
+
+        m_open = re.match(rf"^(?:please\s+)?(?:(?:open|launch|start|play|switch\s+to)\s+)?(?P<app>{ott_alt})$", core)
+        if m_open:
+            return {
+                "action": "open",
+                "app": m_open.group("app").strip(),
+                "query": "",
+                "target": target,
+            }
+        return None
+
+    def _execute_cross_device(self, req: Dict[str, str], *, dry_run: bool = False) -> Dict[str, Any]:
+        app_n = req["app"]
+        qry = req["query"]
+        tgt = req["target"]
+        results: List[Dict[str, Any]] = []
+
+        if tgt in ("laptop", "both"):
+            if dry_run:
+                results.append({
+                    "ok": True,
+                    "device": "laptop",
+                    "app": app_n.title(),
+                    "query": qry,
+                    "method": "browser_search_url" if qry else "native_or_browser",
+                    "fallback_reason": "",
+                    "message": f"[dry_run] Laptop {req['action']} {app_n}" + (f" '{qry}'" if qry else ""),
+                })
+            else:
+                results.append(media_controller.open_laptop_app_or_ott(app_n, qry))
+
+        if tgt in ("tv", "both"):
+            if dry_run:
+                results.append({
+                    "ok": True,
+                    "device": "tv",
+                    "app": app_n.title(),
+                    "query": qry,
+                    "method": "tv_search" if qry else "tv_app",
+                    "fallback_reason": "TV firmware may require remote selection after search." if qry else "",
+                    "message": f"[dry_run] TV {req['action']} {app_n}" + (f" '{qry}'" if qry else ""),
+                })
+            else:
+                tr = home_controller.tv_search_and_open(qry, app_name=app_n) if qry else home_controller.tv_open_app(app_n)
+                tr.setdefault("device", "tv")
+                tr.setdefault("app", tr.get("app_name") or app_n.title())
+                tr.setdefault("method", tr.get("method") or ("tv_search" if qry else "tv_app"))
+                tr.setdefault("fallback_reason", tr.get("fallback_reason") or "")
+                results.append(tr)
+
+        event_bus.emit("device_status", {"app": app_n, "query": qry, "target": tgt, "results": results})
+        ok_all = all(r.get("ok") for r in results)
+        ok_any = any(r.get("ok") for r in results)
+        lines = [f"### Cross-Device Result ({tgt.upper()})"]
+        for r in results:
+            dev = str(r.get("device") or "").upper()
+            st = "OK" if r.get("ok") else "FAILED"
+            note = f" *(Note: {r['fallback_reason']})*" if r.get("fallback_reason") else ""
+            lines.append(f"- **{dev} [{st}]:** {r.get('message', '')}{note}")
+        if tgt == "both":
+            spoken = f"{'Opened' if ok_all else 'Attempted'} {app_n.title()} on both laptop and TV, Boss."
+        elif tgt == "tv":
+            tv_r = results[0]
+            spoken = str(tv_r.get("message") or f"Opened {app_n.title()} on TV, Boss.")
+        else:
+            lap_r = results[0]
+            spoken = str(lap_r.get("message") or f"Opened {app_n.title()} on laptop, Boss.")
+        return {
+            "ok": ok_any,
+            "target": tgt,
+            "app": app_n,
+            "query": qry,
+            "results": results,
+            "markdown": "\n".join(lines),
+            "message": spoken,
+        }
+
+    def _try_mail_command(self, text: str, *, source: str = "chat", speak_reply: bool = True, dry_run: bool = False) -> Optional[Dict[str, Any]]:
+        raw = (text or "").strip()
+        low = re.sub(r"\s+", " ", raw.lower()).strip(" .!?")
+        if not low:
+            return None
+
+        m_reply = re.match(
+            r"^(?:please\s+)?reply\s+(?:to\s+)?(?P<target>.+?)(?:\s+(?:saying|with|that|msg|message)\s+(?P<body>.+))?$",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        if m_reply and not any(k in low for k in ("repeat", "last reply")):
+            target = m_reply.group("target").strip(" .,!?\"'")
+            body_inst = (m_reply.group("body") or "").strip()
+            if "@" in target or "mail" in low or "email" in low or mail_assistant.find_message(target) is not None or len(target.split()) <= 5:
+                prov = "outlook" if "outlook" in low else ("gmail" if "gmail" in low else None)
+                d_res = mail_assistant.draft_reply(target, body_inst, provider=prov)
+                if not d_res.get("ok"):
+                    msg_err = str(d_res.get("message") or "Could not locate matching email.")
+                    msg_obj = event_bus.emit_message("assistant", msg_err, spoken_text=msg_err, tools=[{"name": "mail_assistant", "status": "warning", "summary": "No matching email"}], model="mail_assistant", source=source)
+                    if speak_reply and self.speak_fn and not dry_run:
+                        self.speak_fn(msg_err, interrupt=True)
+                    return {"ok": False, "exit": False, "reply": msg_err, "full_markdown": msg_err, "spoken_summary": msg_err, "model": "mail_assistant", "message": msg_obj}
+                draft = d_res["draft"]
+                pf = auto_fixer.queue_email_reply(draft)
+                cons = pf.to_dict()["consequences"]
+                reply_md = (
+                    f"### Email Reply Draft (`{draft.get('pipeline_tag', '')}`)\n"
+                    f"- **Provider:** `{str(draft['provider']).upper()}`\n"
+                    f"- **To:** `{draft['to_email']}`\n"
+                    f"- **Subject:** {draft['subject']}\n"
+                    f"- **Body Preview:**\n> {draft['body']}\n\n"
+                    f"### Consequences & Risk Check\n"
+                    f"- **Risk Level:** `{cons['risk_level']}` (explicit confirmation required)\n"
+                    f"- **Reversible:** No (Sent emails cannot be undone)\n\n"
+                    f"Say **\"send it\"**, **\"haan karo\"**, or **\"confirm karo\"** to send — or **\"cancel\"** / **\"ruk jao\"** to abort."
+                )
+                spoken = f"Draft ready for {draft['to_display']} via {draft['provider'].capitalize()}, Boss. Risk level HIGH because sent emails cannot be undone. Say send it to confirm, ya cancel bol do."
+                tool = {"name": "mail_reply_draft", "status": "ok", "summary": f"HIGH risk confirmation queued for {draft['to_email']}"}
+                event_bus.emit_tool(tool["name"], tool["status"], tool["summary"])
+                msg_obj = event_bus.emit_message("assistant", reply_md, spoken_text=spoken, tools=[tool], suggestions=["Send it", "Cancel"], model="mail_assistant", source=source)
+                if speak_reply and self.speak_fn and not dry_run:
+                    self.speak_fn(spoken, interrupt=True)
+                return {"ok": True, "exit": False, "reply": reply_md, "full_markdown": reply_md, "spoken_summary": spoken, "draft": draft, "pending_fix": pf.to_dict(), "tools": [tool], "model": "mail_assistant", "message": msg_obj}
+
+        is_outlook = bool(re.search(r"\b(?:outlook|hotmail|office\s*365\s*mail)\b", low)) and any(
+            k in low for k in ("open", "check", "read", "show", "important", "unread", "mail", "mails", "email", "emails", "inbox")
+        )
+        is_gmail = bool(re.search(r"\b(?:gmail|my\s+mails?|my\s+emails?|check\s+mails?|check\s+emails?|unread\s+mails?|unread\s+emails?|important\s+mails?|important\s+emails?|inbox|mails?\s+check)\b", low))
+        if not is_outlook and not is_gmail:
+            return None
+
+        if any(k in low for k in ("volume", "mute", "close", "stop", "remember", "write", "create", "build")):
+            return None
+
+        if is_outlook:
+            res = mail_assistant.check_outlook(open_browser=not dry_run, ocr_fallback=not dry_run)
+            prov_label = "Outlook"
+        else:
+            res = mail_assistant.check_gmail(open_browser=not dry_run, ocr_fallback=not dry_run)
+            prov_label = "Gmail"
+
+        reply_md = str(res.get("markdown") or res.get("message") or "")
+        spoken = str(res.get("spoken_summary") or f"Opened {prov_label}, Boss.")
+        tool = {"name": f"mail_{prov_label.lower()}", "status": "ok" if res.get("ok") else "warning", "summary": f"{len(res.get('messages') or [])} message(s), setup_required={bool(res.get('setup_required'))}"}
+        event_bus.emit_tool(tool["name"], tool["status"], tool["summary"])
+        msg_obj = event_bus.emit_message("assistant", reply_md, spoken_text=spoken, tools=[tool], suggestions=[f"Open {prov_label}", "Cancel"], model="mail_assistant", source=source)
+        if speak_reply and self.speak_fn and not dry_run:
+            self.speak_fn(spoken, interrupt=True)
+        return {"ok": bool(res.get("ok")), "exit": False, "reply": reply_md, "full_markdown": reply_md, "spoken_summary": spoken, "mail_result": res, "tools": [tool], "model": "mail_assistant", "message": msg_obj}
 
     def _is_do_it_followup(self, text: str) -> bool:
         low = re.sub(r"[^\w\s]", " ", (text or "").lower())
@@ -3286,6 +3488,12 @@ class AgentRouter:
             res = {"ok": True, "message": "[dry_run] TV list apps"} if dry_run else home_controller.tv_list_apps()
 
         if res is None:
+            xd_req = self._parse_cross_device_request(text)
+            if xd_req is not None:
+                tool_name = "cross_device_ott"
+                res = self._execute_cross_device(xd_req, dry_run=dry_run)
+
+        if res is None:
             raw_tv = text.strip()
             m_tv_search_app = re.match(
                 r"^(?:please\s+)?(?:search|play|watch|find)\s+(?P<q>.+?)\s+(?:on|in)\s+(?P<app>netflix|prime\s+video|amazon\s+prime|prime|youtube|yt|jiohotstar|hotstar|jiocinema|zee5|sonyliv|spotify)\s+(?:on|in)\s+(?:the\s+)?(?:samsung\s+)?tv\s*[.!?]*$",
@@ -3332,7 +3540,7 @@ class AgentRouter:
 
         if res is None:
             m_tv_open = (
-                re.match(r"^(?:please\s+)?(?:open|launch|start|play|switch\s+to)\s+(?P<app>netflix|prime\s+video|amazon\s+prime|prime|youtube|yt|jiohotstar|hotstar|jiocinema|zee5|sonyliv|spotify|apple\s+tv|plex)\s+(?:on|in)\s+(?:the\s+)?(?:samsung\s+)?tv$", low)
+                re.match(r"^(?:please\s+)?(?:(?:open|launch|start|play|switch\s+to)\s+)?(?P<app>netflix|prime\s+video|amazon\s+prime|prime|youtube|yt|jiohotstar|hotstar|jiocinema|zee5|sonyliv|spotify|apple\s+tv|plex)\s+(?:on|in)\s+(?:the\s+)?(?:samsung\s+)?tv$", low)
                 or re.match(r"^(?:please\s+)?switch\s+(?:the\s+)?tv\s+to\s+(?P<app>[a-z0-9 +_-]+?)(?:\s+app)?$", low)
                 or re.match(r"^tv\s+(?:pe|par)\s+(?P<app>[a-z0-9 +_-]+?)\s+(?:chalao|chala|kholo|open\s+karo)$", low)
             )
@@ -4327,10 +4535,18 @@ class AgentRouter:
             event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
             return self._handle_apply_last_review(source=source, speak_reply=speak_reply)
 
-        if self._is_do_it_followup(text):
+        if self._is_do_it_followup(text) or self._is_explicit_confirm_phrase(text):
             event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
             is_exp = self._is_explicit_confirm_phrase(text)
             return self._execute_pending_action(source=source, speak_reply=speak_reply, explicit_confirmed=is_exp)
+
+        if not explicit_attachments:
+            mail_probe = self._is_mail_intent(text)
+            if mail_probe:
+                event_bus.emit_message("user", text, source=source, attachments=att_meta_for_ui)
+                mail_early = self._try_mail_command(text, source=source, speak_reply=speak_reply, dry_run=dry_run_media)
+                if mail_early is not None:
+                    return mail_early
 
         if not explicit_attachments:
             diag_pf = auto_fixer.diagnose_issue(text, file_path=None)

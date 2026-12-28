@@ -1255,4 +1255,156 @@ class MediaController:
             "message": f"Playing '{top['title']}' on YouTube ({top['source']} -> {launched_via}).",
         }
 
+    def open_laptop_app_or_ott(
+        self,
+        app_name: str,
+        query: str = "",
+        *,
+        prefer_browser_search: bool = True,
+    ) -> Dict[str, Any]:
+        raw_app = (app_name or "").strip()
+        q = (query or "").strip()
+        key = re.sub(r"\s+", " ", raw_app.lower()).strip()
+        alias_map = {
+            "nf": "netflix",
+            "pv": "prime video",
+            "prime": "prime video",
+            "amazon prime": "prime video",
+            "amazon prime video": "prime video",
+            "yt": "youtube",
+            "hotstar": "jiohotstar",
+            "disney hotstar": "jiohotstar",
+            "disney+ hotstar": "jiohotstar",
+            "sp": "spotify",
+            "apple": "apple tv",
+        }
+        canon = alias_map.get(key, key)
+        ott_urls = {
+            "netflix": {
+                "home": "https://www.netflix.com/browse",
+                "search": "https://www.netflix.com/search?q={q}",
+            },
+            "prime video": {
+                "home": "https://www.primevideo.com/",
+                "search": "https://www.primevideo.com/search/ref=atv_nb_sr?phrase={q}",
+            },
+            "youtube": {
+                "home": "https://www.youtube.com/",
+                "search": "https://www.youtube.com/results?search_query={q}",
+            },
+            "jiohotstar": {
+                "home": "https://www.hotstar.com/in",
+                "search": "https://www.hotstar.com/in/explore?search_query={q}",
+            },
+            "jiocinema": {
+                "home": "https://www.jiocinema.com/",
+                "search": "https://www.jiocinema.com/search/{q}",
+            },
+            "zee5": {
+                "home": "https://www.zee5.com/",
+                "search": "https://www.zee5.com/search?q={q}",
+            },
+            "sonyliv": {
+                "home": "https://www.sonyliv.com/",
+                "search": "https://www.sonyliv.com/search/{q}",
+            },
+            "spotify": {
+                "home": "https://open.spotify.com/",
+                "search": "https://open.spotify.com/search/{q}",
+            },
+            "apple tv": {
+                "home": "https://tv.apple.com/",
+                "search": "https://tv.apple.com/search?term={q}",
+            },
+            "mx player": {
+                "home": "https://www.mxplayer.in/",
+                "search": "https://www.mxplayer.in/search?query={q}",
+            },
+        }
+        urls = ott_urls.get(canon)
+
+        if q and urls and prefer_browser_search:
+            encoded = urllib.parse.quote_plus(q)
+            search_url = urls["search"].format(q=encoded)
+            try:
+                webbrowser.open(search_url)
+                event_bus.log("INFO", "media_controller", f"Laptop OTT search opened in browser: {search_url}")
+                return {
+                    "ok": True,
+                    "device": "laptop",
+                    "app": canon.title(),
+                    "query": q,
+                    "method": "browser_search_url",
+                    "url": search_url,
+                    "fallback_reason": "",
+                    "message": f"Opened {canon.title()} search for '{q}' in your default browser, Boss.",
+                }
+            except Exception as exc:
+                event_bus.log("ERROR", "media_controller", f"Failed opening browser search URL ({search_url}): {exc}", exc)
+                return {
+                    "ok": False,
+                    "device": "laptop",
+                    "app": canon.title(),
+                    "query": q,
+                    "method": "browser_error",
+                    "error": str(exc),
+                    "fallback_reason": str(exc),
+                    "message": f"Couldn't open {canon.title()} search in browser: {exc}",
+                }
+
+        install_info = self.check_platform_installed(canon)
+        if install_info.get("installed"):
+            l_res = self.launch_installed_app(canon, direct_url="", title=q, allow_browser_fallback=False)
+            if l_res.get("launched") or l_res.get("ok"):
+                reason = ""
+                if q and not l_res.get("searched"):
+                    reason = "Native app opened; manual in-app search may be needed if keyboard focus is blocked."
+                return {
+                    "ok": True,
+                    "device": "laptop",
+                    "app": canon.title(),
+                    "query": q,
+                    "method": "native_app",
+                    "url": "",
+                    "fallback_reason": reason,
+                    "message": f"Opened {canon.title()} app on laptop, Boss." + (f" ({reason})" if reason else ""),
+                }
+
+        if urls:
+            target_url = urls["search"].format(q=urllib.parse.quote_plus(q)) if q else urls["home"]
+            try:
+                webbrowser.open(target_url)
+                reason = "Native app not installed; opened in default browser."
+                return {
+                    "ok": True,
+                    "device": "laptop",
+                    "app": canon.title(),
+                    "query": q,
+                    "method": "browser_fallback",
+                    "url": target_url,
+                    "fallback_reason": reason,
+                    "message": f"Opened {canon.title()} in your default browser, Boss.",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "device": "laptop",
+                    "app": canon.title(),
+                    "query": q,
+                    "method": "browser_error",
+                    "error": str(exc),
+                    "fallback_reason": str(exc),
+                    "message": f"Couldn't open {canon.title()} on laptop: {exc}",
+                }
+
+        return {
+            "ok": False,
+            "device": "laptop",
+            "app": raw_app,
+            "query": q,
+            "method": "not_found",
+            "fallback_reason": "App not installed and no web URL registered.",
+            "message": f"Couldn't find '{raw_app}' on laptop, Boss.",
+        }
+
 media_controller = MediaController()

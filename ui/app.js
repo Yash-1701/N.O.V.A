@@ -1174,6 +1174,123 @@
 
 
 
+  function appendDeviceStatusCard(ev) {
+    const results = Array.isArray(ev && ev.results) ? ev.results : [];
+    if (!results.length) return;
+    if (els.emptyState) els.emptyState.hidden = true;
+
+    const card = document.createElement('div');
+    card.className = 'device-status-card';
+
+    const head = document.createElement('div');
+    head.className = 'deliverable-head';
+    const title = document.createElement('span');
+    title.className = 'deliverable-plat';
+    const qPart = ev.query ? ` • "${ev.query}"` : '';
+    title.textContent = `CROSS-DEVICE • ${String(ev.app || 'APP').toUpperCase()}${qPart}`;
+    const tgtBadge = document.createElement('span');
+    tgtBadge.className = 'badge';
+    tgtBadge.textContent = String(ev.target || '').toUpperCase();
+    head.append(title, tgtBadge);
+
+    const grid = document.createElement('div');
+    grid.className = 'device-status-grid';
+    results.forEach((r) => {
+      const tile = document.createElement('div');
+      tile.className = `device-tile ${r.ok ? 'is-ok' : 'is-err'}`;
+      const top = document.createElement('div');
+      top.className = 'device-tile-head';
+      const dev = document.createElement('strong');
+      dev.textContent = String(r.device || 'DEVICE').toUpperCase();
+      const st = document.createElement('span');
+      st.className = 'badge';
+      st.textContent = r.ok ? 'OK' : 'FAILED';
+      top.append(dev, st);
+
+      const msg = document.createElement('div');
+      msg.className = 'device-tile-msg';
+      msg.textContent = r.message || r.error || '';
+      tile.append(top, msg);
+      if (r.fallback_reason) {
+        const note = document.createElement('div');
+        note.className = 'device-tile-note';
+        note.textContent = r.fallback_reason;
+        tile.append(note);
+      }
+      grid.append(tile);
+    });
+
+    card.append(head, grid);
+    els.chatFeed.appendChild(card);
+    scrollFeed();
+  }
+
+  function appendMailCards(ev) {
+    const msgs = Array.isArray(ev && ev.messages) ? ev.messages : [];
+    if (!msgs.length) return;
+    if (els.emptyState) els.emptyState.hidden = true;
+    const provLabel = String(ev.provider || 'MAIL').toUpperCase();
+    const wrap = document.createElement('div');
+    wrap.className = 'mail-cards-wrap';
+
+    msgs.slice(0, 8).forEach((m) => {
+      const card = document.createElement('div');
+      card.className = `mail-card${m.important ? ' is-important' : ''}`;
+
+      const head = document.createElement('div');
+      head.className = 'mail-card-head';
+      const sender = document.createElement('span');
+      sender.className = 'mail-sender';
+      sender.textContent = m.sender || m.sender_email || 'Unknown Sender';
+      const badge = document.createElement('span');
+      badge.className = `badge ${m.important ? 'mail-badge-imp' : ''}`;
+      badge.textContent = m.important ? `${provLabel} • IMPORTANT` : `${provLabel} • UNREAD`;
+      head.append(sender, badge);
+
+      const subj = document.createElement('div');
+      subj.className = 'mail-subject';
+      subj.textContent = m.subject || '(No Subject)';
+
+      card.append(head, subj);
+      if (m.snippet) {
+        const snip = document.createElement('div');
+        snip.className = 'mail-snippet';
+        snip.textContent = m.snippet.slice(0, 140);
+        card.append(snip);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'deliverable-actions';
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn btn-primary btn-sm';
+      openBtn.textContent = 'Open in Browser';
+      openBtn.addEventListener('click', () => {
+        fetch('/api/mail/open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: m.provider || ev.provider || 'gmail', url: m.url || null }),
+        }).catch((e) => appendLog({ level: 'ERROR', source: 'mail', message: String(e) }));
+      });
+      const replyBtn = document.createElement('button');
+      replyBtn.type = 'button';
+      replyBtn.className = 'btn btn-ghost btn-sm';
+      replyBtn.textContent = 'Draft Reply';
+      replyBtn.addEventListener('click', () => {
+        if (els.chatInput) {
+          els.chatInput.value = `reply to ${m.sender_email || m.sender} saying `;
+          els.chatInput.focus();
+        }
+      });
+      actions.append(openBtn, replyBtn);
+      card.append(actions);
+      wrap.append(card);
+    });
+
+    els.chatFeed.appendChild(wrap);
+    scrollFeed();
+  }
+
   function appendDeliverableCard(d) {
     if (!d || !d.file_path) return;
     if (els.emptyState) els.emptyState.hidden = true;
@@ -1287,6 +1404,12 @@
         break;
       case 'watch_alert':
         appendLog({ level: 'WARNING', source: 'watch', message: ev.message || 'New issue spotted on screen.' });
+        break;
+      case 'device_status':
+        appendDeviceStatusCard(ev);
+        break;
+      case 'mail_cards':
+        appendMailCards(ev);
         break;
       case 'deliverable':
         appendDeliverableCard(ev);

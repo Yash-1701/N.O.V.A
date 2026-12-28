@@ -473,6 +473,90 @@ body[data-state="error"] .orb-ring-inner { animation: pulse-ring 0.9s ease-in-ou
   flex-wrap: wrap;
   gap: 6px;
 }
+.mail-cards-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 88%;
+}
+.mail-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: linear-gradient(135deg, rgba(14, 116, 144, 0.14), rgba(11, 22, 42, 0.88));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mail-card.is-important {
+  border-color: rgba(251, 191, 36, 0.55);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(11, 22, 42, 0.9));
+}
+.mail-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mail-sender {
+  font-weight: 700;
+  font-size: 0.84rem;
+  color: var(--text-main);
+}
+.mail-badge-imp {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.55);
+}
+.mail-subject {
+  font-size: 0.86rem;
+  color: #bae6fd;
+}
+.mail-snippet {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+.device-status-card {
+  align-self: flex-start;
+  max-width: 90%;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: linear-gradient(135deg, rgba(14, 116, 144, 0.14), rgba(11, 22, 42, 0.9));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.device-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+}
+.device-tile {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(5, 9, 17, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.device-tile.is-ok { border-color: rgba(52, 211, 153, 0.45); }
+.device-tile.is-err { border-color: rgba(248, 113, 113, 0.5); }
+.device-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.78rem;
+}
+.device-tile-msg {
+  font-size: 0.78rem;
+  color: var(--text-main);
+}
+.device-tile-note {
+  font-size: 0.72rem;
+  color: #fde68a;
+}
 .msg-body a.hud-link { color: #67e8f9; text-decoration: underline; text-underline-offset: 2px; }
 .msg-body a.hud-link:hover { color: #a5f3fc; }
 .msg-body ul { margin: 4px 0 8px 18px; padding: 0; }

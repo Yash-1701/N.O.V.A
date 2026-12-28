@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -21,10 +21,30 @@ try:
 except Exception:
     SamsungTVWS = None
 
-BASE_DIR = Path(__file__).resolve().parent
-TOKEN_FILE = BASE_DIR / "tv_token.txt"
+try:
+    import urllib3 as _urllib3
+    _urllib3.disable_warnings(_urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
 
-load_dotenv(BASE_DIR / ".env")
+BASE_DIR = Path(__file__).resolve().parent
+TOKEN_FILE = (BASE_DIR / "tv_token.txt").resolve()
+
+load_dotenv(BASE_DIR / ".env", override=True)
+
+_KNOWN_APP_IDS: Dict[str, List[str]] = {
+    "prime video": ["3201910019365", "3201512006785", "org.tizen.primevideo"],
+    "netflix": ["3201907018807", "11101200001", "org.tizen.netflix-app"],
+    "youtube": ["111299001912"],
+    "spotify": ["3201606009684"],
+    "apple tv": ["3201807016597"],
+    "jiohotstar": ["3201909019075", "3201802015830", "3201606009798", "3202006020892", "3202305031161"],
+    "zee5": ["3201905018508", "3201805016341", "3201910019378"],
+    "sonyliv": ["3201805016278", "3201901017640", "3202007021281"],
+    "mx player": ["3202009021802"],
+    "plex": ["3201512006963"],
+    "internet": ["org.tizen.browser", "3201907018784"],
+}
 
 _APP_ALIASES: Dict[str, List[str]] = {
     "prime video": ["prime video", "amazon prime", "amazon prime video", "prime"],
@@ -105,7 +125,7 @@ class HomeController:
         self._tv_timeout: float = 8.0
 
     def _get_config(self) -> Dict[str, str]:
-        load_dotenv(BASE_DIR / ".env", override=False)
+        load_dotenv(BASE_DIR / ".env", override=True)
         ip = os.getenv("SAMSUNG_TV_IP", "").strip()
         mac = os.getenv("SAMSUNG_TV_MAC", "").strip()
         hdmi_key = os.getenv("SAMSUNG_TV_TATA_PLAY_HDMI", "KEY_HDMI1").strip().upper() or "KEY_HDMI1"
@@ -152,7 +172,7 @@ class HomeController:
     def _send_wol(self, mac_hex: str, target_ip: str = "") -> List[str]:
         mac_bytes = bytes.fromhex(mac_hex)
         packet = b"\xff" * 6 + mac_bytes * 16
-        targets: List[tuple[str, int]] = [
+        targets: List[Tuple[str, int]] = [
             ("255.255.255.255", 9),
             ("255.255.255.255", 7),
         ]
@@ -289,25 +309,79 @@ class HomeController:
 
         return self._with_tv(f"key {key}", _do_key)
 
-    def _populate_cache(self, apps: List[Dict[str, Any]]) -> None:
+    def _populate_cache(self, apps: Any) -> int:
+        entries: List[Any] = []
+        if isinstance(apps, list):
+            entries = apps
+        elif isinstance(apps, dict):
+            nested = apps.get("data")
+            if isinstance(nested, dict) and isinstance(nested.get("data"), list):
+                entries = nested["data"]
+            elif isinstance(nested, list):
+                entries = nested
+            elif apps.get("appId") or apps.get("app_id") or apps.get("id"):
+                entries = [apps]
+        else:
+            return 0
+
         cache: Dict[str, str] = {}
         display: Dict[str, str] = {}
-        for item in apps:
+        for item in entries:
             if not isinstance(item, dict):
                 continue
-            app_id = str(item.get("appId") or item.get("app_id") or "").strip()
+            app_id = str(item.get("appId") or item.get("app_id") or item.get("id") or "").strip()
             name = str(item.get("name") or "").strip()
             if not app_id or not name:
                 continue
             cache[name.lower()] = app_id
             display[app_id] = name
-        self._app_cache = cache
-        self._app_display = display
-        self._app_cache_ts = time.time()
+        if cache:
+            self._app_cache.update(cache)
+            self._app_display.update(display)
+            self._app_cache_ts = time.time()
+        return len(cache)
+
+    def _canonical_app_key(self, app_name: str) -> Optional[str]:
+        q = re.sub(r"\s+", " ", (app_name or "").lower()).strip()
+        if not q:
+            return None
+        if q in _KNOWN_APP_IDS:
+            return q
+        for canon, aliases in _APP_ALIASES.items():
+            if q == canon or q in aliases or any(a in q for a in aliases):
+                return canon
+        return None
+
+    def _probe_known_app(self, tv: Any, app_name: str) -> Optional[Tuple[str, str]]:
+        canon = self._canonical_app_key(app_name)
+        if not canon:
+            return None
+        for aid in _KNOWN_APP_IDS.get(canon, []):
+            try:
+                st = tv.rest_app_status(aid)
+                if isinstance(st, dict) and st.get("id"):
+                    found_id = str(st.get("id")).strip()
+                    found_name = str(st.get("name") or canon.title()).strip()
+                    if found_id:
+                        self._app_cache[found_name.lower()] = found_id
+                        self._app_cache[canon] = found_id
+                        self._app_display[found_id] = found_name
+                        self._app_cache_ts = time.time()
+                        return found_id, found_name
+            except Exception:
+                continue
+        return None
+
+    def _probe_all_known_apps(self, tv: Any) -> int:
+        found = 0
+        for canon in _KNOWN_APP_IDS:
+            if self._probe_known_app(tv, canon) is not None:
+                found += 1
+        return found
 
     def tv_list_apps(self, refresh: bool = False) -> Dict[str, Any]:
         if not refresh and self._app_cache and (time.time() - self._app_cache_ts) < 600:
-            items = [{"name": self._app_display.get(aid, n), "app_id": aid} for n, aid in sorted(self._app_cache.items())]
+            items = [{"name": self._app_display.get(aid, n), "app_id": aid} for aid, n in sorted(self._app_display.items(), key=lambda kv: kv[1].lower())]
             return {
                 "ok": True,
                 "apps": items,
@@ -316,16 +390,22 @@ class HomeController:
             }
 
         def _do_list(tv: Any) -> Dict[str, Any]:
-            raw_apps = tv.app_list()
-            if not raw_apps:
+            raw_apps: Any = None
+            try:
+                raw_apps = tv.app_list()
+            except Exception as ws_exc:
+                event_bus.log("INFO", "home_controller", f"WebSocket app_list unavailable ({type(ws_exc).__name__}); probing REST app IDs.")
+            count = self._populate_cache(raw_apps)
+            if count == 0:
+                count = self._probe_all_known_apps(tv)
+            if not self._app_display:
                 return {
                     "ok": False,
                     "apps": [],
                     "error": "empty_app_list",
                     "message": "Boss, the TV returned no installed app list (some Samsung models restrict app listing).",
                 }
-            self._populate_cache(raw_apps)
-            items = [{"name": self._app_display.get(aid, n), "app_id": aid} for n, aid in sorted(self._app_cache.items())]
+            items = [{"name": n, "app_id": aid} for aid, n in sorted(self._app_display.items(), key=lambda kv: kv[1].lower())]
             names_preview = ", ".join(it["name"] for it in items[:15])
             event_bus.log("INFO", "home_controller", f"Cached {len(items)} Samsung TV apps.")
             return {
@@ -337,7 +417,7 @@ class HomeController:
 
         return self._with_tv("list apps", _do_list)
 
-    def _resolve_app_id(self, app_name: str) -> Optional[tuple[str, str]]:
+    def _resolve_app_id(self, app_name: str) -> Optional[Tuple[str, str]]:
         q = re.sub(r"\s+", " ", (app_name or "").lower()).strip()
         if not q or not self._app_cache:
             return None
@@ -367,31 +447,36 @@ class HomeController:
         if not target:
             return {"ok": False, "error": "empty_app_name", "message": "Please tell me which TV app to open, Boss."}
 
-        if not self._app_cache:
-            list_res = self.tv_list_apps(refresh=True)
-            if not list_res.get("ok"):
-                return list_res
-
         match = self._resolve_app_id(target)
-        if not match:
-            list_res = self.tv_list_apps(refresh=True)
-            if list_res.get("ok"):
-                match = self._resolve_app_id(target)
-        if not match:
-            msg = f"Boss, I couldn't find '{target}' among the installed apps on your Samsung TV."
-            event_bus.log("WARNING", "home_controller", msg)
-            return {"ok": False, "error": "app_not_found", "message": msg}
-
-        app_id, display_name = match
 
         def _do_open(tv: Any) -> Dict[str, Any]:
+            resolved = match or self._probe_known_app(tv, target)
+            if not resolved:
+                try:
+                    raw_apps = tv.app_list()
+                    self._populate_cache(raw_apps)
+                except Exception as ws_exc:
+                    event_bus.log("INFO", "home_controller", f"tv.app_list fallback failed ({type(ws_exc).__name__}).")
+                resolved = self._resolve_app_id(target)
+            if not resolved:
+                msg = f"Boss, I couldn't find '{target}' among the installed apps on your Samsung TV."
+                event_bus.log("WARNING", "home_controller", msg)
+                return {"ok": False, "error": "app_not_found", "message": msg}
+
+            app_id, display_name = resolved
             method_used = "run_app"
             try:
                 tv.run_app(app_id)
             except Exception as run_exc:
                 event_bus.log("INFO", "home_controller", f"tv.run_app({app_id}) failed, trying rest_app_run: {run_exc}")
                 method_used = "rest_app_run"
-                tv.rest_app_run(app_id)
+                rest_res = tv.rest_app_run(app_id)
+                if isinstance(rest_res, dict) and rest_res.get("status") == 404:
+                    return {
+                        "ok": False,
+                        "error": "app_not_installed",
+                        "message": f"Boss, '{display_name}' ({app_id}) is not installed on your TV.",
+                    }
             event_bus.log("INFO", "home_controller", f"Opened {display_name} ({app_id}) on TV via {method_used}.")
             return {
                 "ok": True,
@@ -401,7 +486,7 @@ class HomeController:
                 "message": f"Opening {display_name} on your TV, Boss.",
             }
 
-        return self._with_tv(f"open {display_name}", _do_open)
+        return self._with_tv(f"open {target}", _do_open)
 
     def tv_search_and_open(
         self,
@@ -427,20 +512,36 @@ class HomeController:
             time.sleep(4.0)
 
         def _do_search(tv: Any) -> Dict[str, Any]:
+            deep_tried = False
+            if opened_label and self._app_cache:
+                m_aid = self._resolve_app_id(opened_label)
+                if m_aid:
+                    aid_val = m_aid[0]
+                    try:
+                        tv.run_app(aid_val, app_type="DEEP_LINK", meta_tag=q)
+                        deep_tried = True
+                        steps.append(f"deep_link:{aid_val}")
+                    except Exception:
+                        pass
+
             nav_keys = ["KEY_LEFT", "KEY_UP", "KEY_ENTER"]
             for k in nav_keys:
                 tv.send_key(k)
                 steps.append(k)
                 time.sleep(0.45)
 
-            tv.send_text(q)
-            steps.append(f"send_text:{q}")
-            time.sleep(0.55)
+            text_sent = False
+            try:
+                tv.send_text(q)
+                text_sent = True
+                steps.append(f"send_text:{q}")
+                time.sleep(0.55)
+                tv.send_key("KEY_ENTER")
+                steps.append("KEY_ENTER")
+            except Exception as txt_exc:
+                steps.append(f"send_text_skipped:{type(txt_exc).__name__}")
 
-            tv.send_key("KEY_ENTER")
-            steps.append("KEY_ENTER")
-
-            if auto_play:
+            if auto_play and text_sent:
                 time.sleep(1.5)
                 if "youtube" in app_low:
                     tv.send_key("KEY_DOWN")
@@ -449,14 +550,22 @@ class HomeController:
                 tv.send_key("KEY_ENTER")
                 steps.append("auto_play:KEY_ENTER")
 
-            event_bus.log("INFO", "home_controller", f"TV search completed ({opened_label}): {' -> '.join(steps)}")
+            manual_note = (
+                "TV firmware may ignore automated in-app search keys; use your TV remote if results did not populate."
+            )
+            event_bus.log("INFO", "home_controller", f"TV search best-effort ({opened_label}): {' -> '.join(steps)}")
             return {
                 "ok": True,
+                "device": "tv",
                 "query": q,
                 "app_name": opened_label,
                 "auto_play": auto_play,
+                "deep_link_attempted": deep_tried,
+                "text_sent": text_sent,
+                "manual_selection_needed": True,
+                "fallback_reason": manual_note,
                 "steps": steps,
-                "message": f"Searched '{q}' on {opened_label} on your TV, Boss.",
+                "message": f"Opened {opened_label} on your TV and tried searching '{q}', Boss. Manual remote selection may be needed.",
             }
 
         return self._with_tv(f"search '{q}'", _do_search)

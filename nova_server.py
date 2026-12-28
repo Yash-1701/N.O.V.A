@@ -1044,6 +1044,70 @@ async def api_research_cache_clear():
     cleared = research_cache.clear()
     return {"ok": True, "cleared": cleared}
 
+class MailOpenRequest(BaseModel):
+    provider: str = "gmail"
+    url: Optional[str] = None
+
+class MailDraftRequest(BaseModel):
+    target: str
+    body: str = ""
+    provider: Optional[str] = None
+
+@app.get("/api/mail/status")
+async def api_mail_status():
+    from mail_assistant import mail_assistant
+
+    return {"ok": True, "mail": mail_assistant.get_status()}
+
+@app.get("/api/mail/messages")
+async def api_mail_messages(provider: Optional[str] = None):
+    from mail_assistant import mail_assistant
+
+    return {"ok": True, "messages": mail_assistant.get_last_messages(provider=provider)}
+
+@app.post("/api/mail/open")
+async def api_mail_open(req: MailOpenRequest):
+    from mail_assistant import mail_assistant
+
+    return mail_assistant.open_inbox(req.provider, url=req.url)
+
+@app.post("/api/mail/draft")
+async def api_mail_draft(req: MailDraftRequest):
+    from mail_assistant import mail_assistant
+
+    d_res = mail_assistant.draft_reply(req.target, req.body, provider=req.provider)
+    if not d_res.get("ok"):
+        return JSONResponse(d_res, status_code=404)
+    pf = auto_fixer.queue_email_reply(d_res["draft"])
+    return {"ok": True, "draft": d_res["draft"], "pending_fix": pf.to_dict()}
+
+class CrossDeviceRequest(BaseModel):
+    app: str
+    query: str = ""
+    target: str = "laptop"
+
+@app.post("/api/devices/open")
+async def api_devices_open(req: CrossDeviceRequest):
+    from home_controller import home_controller
+    from media_controller import media_controller
+
+    tgt = (req.target or "laptop").lower().strip()
+    app_n = (req.app or "").strip()
+    qry = (req.query or "").strip()
+    results: List[Dict[str, Any]] = []
+    if tgt in ("laptop", "both"):
+        results.append(media_controller.open_laptop_app_or_ott(app_n, qry))
+    if tgt in ("tv", "both"):
+        tr = home_controller.tv_search_and_open(qry, app_name=app_n) if qry else home_controller.tv_open_app(app_n)
+        tr.setdefault("device", "tv")
+        tr.setdefault("app", tr.get("app_name") or app_n)
+        tr.setdefault("method", tr.get("method") or ("tv_search" if qry else "tv_app"))
+        tr.setdefault("fallback_reason", tr.get("fallback_reason") or "")
+        results.append(tr)
+    payload = {"app": app_n, "query": qry, "target": tgt, "results": results}
+    event_bus.emit("device_status", payload)
+    return {"ok": any(r.get("ok") for r in results), **payload}
+
 @app.post("/api/deliverable/open-file")
 async def api_deliverable_open_file(req: DeliverablePathRequest):
     p = Path(req.path or "").resolve()

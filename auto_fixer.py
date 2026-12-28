@@ -185,6 +185,28 @@ def assess_consequences(pf: PendingFix) -> ConsequenceReport:
             effects.append(f"Installs '{st.target}' into the active Python environment; may update transitive dependencies.")
             rollback_notes.append(f"Run pip uninstall {st.target}")
 
+        elif k == "send_email":
+            risk = _bump_risk(risk, "HIGH")
+            reversible = False
+            draft = st.payload or {}
+            to_addr = str(draft.get("to_email") or st.target)
+            subj = str(draft.get("subject") or "")
+            prov = str(draft.get("provider") or "mail").upper()
+            body_prev = str(draft.get("body") or "")[:180]
+            targets.append(f"{prov}:{to_addr}")
+            effects.append(f"Sends an email to '{to_addr}' with subject '{subj}'. Sent emails cannot be undone.")
+            if body_prev:
+                effects.append(f"Body preview: \"{body_prev}\"")
+            rollback_notes.append("Sent emails cannot be undone")
+
+        elif k == "switch_playback":
+            payload = st.payload or {}
+            tgt = str(payload.get("target") or "laptop")
+            risk = _bump_risk(risk, "MEDIUM" if tgt in ("tv", "both") else "LOW")
+            targets.append(f"{tgt}:{st.target}")
+            effects.append(f"Interrupts any active playback or switches app/input on {tgt} to '{st.target}'.")
+            rollback_notes.append("Switch back to the previous app/input anytime")
+
         elif k == "clear_cache":
             p = Path(st.target)
             targets.append(str(p))
@@ -468,6 +490,48 @@ class AutoFixer:
 
         return None
 
+    def queue_email_reply(self, draft: Dict[str, Any], *, session_id: str = "default") -> PendingFix:
+        to_email = str(draft.get("to_email") or "").strip()
+        subj = str(draft.get("subject") or "Re: Message").strip()
+        prov = str(draft.get("provider") or "gmail").lower()
+        pf = PendingFix(
+            fix_id=f"mail_{uuid.uuid4().hex[:8]}",
+            category="email",
+            root_cause=f"Ready to send {prov.upper()} reply to {to_email} ({subj})",
+            possible_problems=[f"Sending an external email to {to_email} cannot be undone once dispatched."],
+            recommended_fixes=[f"Verify recipient, subject, and reply body, then say 'send it' / 'confirm karo' to send or 'cancel' to abort."],
+            steps=[
+                FixStep(
+                    kind="send_email",
+                    target=to_email,
+                    description=f"Send {prov.upper()} reply to {to_email} — Subject: {subj}",
+                    payload=dict(draft),
+                    destructive=False,
+                )
+            ],
+            awaiting_confirmation=True,
+        )
+        return self._store_pending(pf, session_id=session_id)
+
+    def queue_cross_device_action(self, app_name: str, query: str, target: str, *, session_id: str = "default") -> PendingFix:
+        desc = f"Switch {target} to {app_name}" + (f" and search '{query}'" if query else "")
+        pf = PendingFix(
+            fix_id=f"dev_{uuid.uuid4().hex[:8]}",
+            category="playback",
+            root_cause=desc,
+            possible_problems=[f"Active stream or current TV input on {target} will be interrupted."],
+            recommended_fixes=[f"Say 'Karo Tum' to proceed ({desc})."],
+            steps=[
+                FixStep(
+                    kind="switch_playback",
+                    target=app_name,
+                    description=desc,
+                    payload={"app": app_name, "query": query, "target": target},
+                )
+            ],
+        )
+        return self._store_pending(pf, session_id=session_id)
+
     def _run_step(self, step: FixStep, *, confirmed_destructive: bool, exports_dir: Path) -> Tuple[bool, str, str]:
         if step.destructive and not confirmed_destructive:
             return False, f"Blocked destructive step pending explicit confirmation: {step.description}", ""
@@ -528,6 +592,34 @@ class AutoFixer:
                 event_bus.log("ERROR", "auto_fixer", f"pip install {pkg} exception: {exc}", exc)
                 return False, f"pip install '{pkg}' error: {exc}", ""
 
+        if k == "send_email":
+            from mail_assistant import mail_assistant
+
+            s_res = mail_assistant.send_reply(step.payload or {})
+            if s_res.get("ok"):
+                return True, str(s_res.get("message") or f"Sent email to {step.target}."), ""
+            return False, str(s_res.get("message") or s_res.get("error") or "Email send failed."), ""
+
+        if k == "switch_playback":
+            from home_controller import home_controller
+            from media_controller import media_controller
+
+            p = step.payload or {}
+            app_n = str(p.get("app") or step.target)
+            qry = str(p.get("query") or "")
+            tgt = str(p.get("target") or "laptop")
+            notes: List[str] = []
+            ok_any = False
+            if tgt in ("laptop", "both"):
+                lr = media_controller.open_laptop_app_or_ott(app_n, qry)
+                ok_any = ok_any or bool(lr.get("ok"))
+                notes.append(f"Laptop: {lr.get('message', '')}")
+            if tgt in ("tv", "both"):
+                tr = home_controller.tv_search_and_open(qry, app_name=app_n) if qry else home_controller.tv_open_app(app_n)
+                ok_any = ok_any or bool(tr.get("ok"))
+                notes.append(f"TV: {tr.get('message', '')}")
+            return ok_any, " | ".join(notes), ""
+
         return False, f"Unknown fix step kind: {k}", ""
 
     def _verify_after_fix(self, pf: PendingFix) -> Tuple[bool, str]:
@@ -587,6 +679,10 @@ class AutoFixer:
                     notes.append(f"WARN: module '{mod_name}' still not found via find_spec")
             elif st.kind == "pdf_export":
                 notes.append("PASS: Annotated review copy exported; original PDF preserved untouched")
+            elif st.kind == "send_email":
+                notes.append(f"PASS: Reply dispatched to {st.target}")
+            elif st.kind == "switch_playback":
+                notes.append(f"PASS: Switched playback target to {st.target}")
         return all_ok, "; ".join(notes)
 
     def execute_pending_fix(
