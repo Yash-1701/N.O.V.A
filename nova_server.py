@@ -189,9 +189,13 @@ class NovaRuntime:
         capture_controller.bind_audio_context(self.audio, self.wake)
         music_engine.bind_pa_lock(self.audio._pa_lock)
         self.meet = MeetListener(on_question=self._on_meet_question)
-        self.meet_overlay = MeetOverlay(on_exit=lambda: self.set_meet_mode(False))
+        self.meet_overlay = MeetOverlay(
+            on_exit=lambda: self.set_meet_mode(False),
+            on_shutdown=self.immediate_shutdown,
+        )
         self._meet_mode = False
         self._pre_meet_mini_mode = False
+        self._pre_meet_session_active = False
         self._meet_clickthrough = False
         self._ws_clients: Set[WebSocket] = set()
         event_bus.subscribe(self._relay_meet_event_to_overlay)
@@ -505,6 +509,7 @@ class NovaRuntime:
         if want:
             if not self._meet_mode:
                 self._pre_meet_mini_mode = bool(self._mini_mode)
+                self._pre_meet_session_active = bool(self.wake.session_active)
             self._meet_mode = True
             self.audio.set_silent_mode(True)
             st = self.meet.start()
@@ -516,7 +521,7 @@ class NovaRuntime:
             ov_st = self.meet_overlay.show()
             event_bus.set_state("listening", "MEET (SILENT)")
             event_bus.emit("meet_state", {**st, "active": True, "silent": True, "overlay": True, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": self._meet_clickthrough})
-            event_bus.log("INFO", "nova_server", "Meet co-pilot mode ENABLED (Mini Mode + native overlay, TTS suppressed).")
+            event_bus.log("INFO", "nova_server", f"Meet co-pilot mode ENABLED (wake_bypass=True, prev_session={self._pre_meet_session_active}, TTS suppressed).")
             return {"ok": True, **st, "active": True, "silent": True, "overlay": True, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": self._meet_clickthrough}
 
         self._meet_mode = False
@@ -525,9 +530,14 @@ class NovaRuntime:
         st = self.meet.stop()
         self.audio.set_silent_mode(False)
         self.set_mini_mode(self._pre_meet_mini_mode)
+        if not self._pre_meet_session_active:
+            try:
+                self.wake.sleep_session(reason="meet_exit")
+            except Exception:
+                pass
         event_bus.set_state("idle", "Standing by")
         event_bus.emit("meet_state", {**st, "active": False, "silent": False, "overlay": False, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": False})
-        event_bus.log("INFO", "nova_server", "Meet co-pilot mode DISABLED (overlay hidden, TTS restored).")
+        event_bus.log("INFO", "nova_server", f"Meet co-pilot mode DISABLED (restored_session={self._pre_meet_session_active}, TTS restored).")
         return {"ok": True, **st, "active": False, "silent": False, "overlay": False, "overlay_native": bool(ov_st.get("supported")), "overlay_status": ov_st, "clickthrough": False}
 
     def start_background(self, enable_wake: bool = True) -> None:
@@ -632,23 +642,36 @@ class NovaRuntime:
         md_raw = str(result.get("full_markdown") or result.get("reply") or "").strip()
         md_clean = re.sub(r"`?\[RESEARCH\s*->\s*LOCAL\s*COMPOSE\]`?\s*(?:\(cached\))?", "", md_raw, flags=re.IGNORECASE)
         md_clean = re.sub(r"\n*\*Freshness note:[\s\S]*?\*\s*$", "", md_clean, flags=re.IGNORECASE)
-        md_clean = re.sub(r"\n*###\s+Sources\s*\n[\s\S]*$", "", md_clean, flags=re.IGNORECASE)
-        md_clean = md_clean.strip()
-        plain_lines = []
-        for ln in md_clean.splitlines():
-            s = ln.rstrip()
-            if s.startswith("### "):
-                plain_lines.append(s[4:].strip().upper())
-            elif s.startswith("## "):
-                plain_lines.append(s[3:].strip().upper())
-            elif s.startswith("# "):
-                plain_lines.append(s[2:].strip().upper())
+        md_clean = re.sub(r"\n*###\s+Sources\s*\n[\s\S]*$", "", md_clean, flags=re.IGNORECASE).strip()
+
+        fence_re = re.compile(r"(```[a-zA-Z0-9_+#.-]*[ \t]*\r?\n[\s\S]*?```)")
+        segments = fence_re.split(md_clean)
+        out_parts: List[str] = []
+        bullets: List[str] = []
+        for idx, seg in enumerate(segments):
+            if idx % 2 == 1:
+                out_parts.append(seg.rstrip("\r\n"))
             else:
-                plain_lines.append(re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
-        full_text = re.sub(r"\n{3,}", "\n\n", "\n".join(plain_lines)).strip()
-        bullets = [ln.lstrip("-*• ").strip() for ln in md_clean.splitlines() if re.match(r"^\s*[-*•]\s+", ln)]
+                plain_lines: List[str] = []
+                for ln in seg.splitlines():
+                    s = ln.rstrip()
+                    if s.startswith("### "):
+                        plain_lines.append(s[4:].strip().upper())
+                    elif s.startswith("## "):
+                        plain_lines.append(s[3:].strip().upper())
+                    elif s.startswith("# "):
+                        plain_lines.append(s[2:].strip().upper())
+                    else:
+                        plain_lines.append(re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
+                    if re.match(r"^\s*[-*•]\s+", s):
+                        bullets.append(s.lstrip("-*• ").strip())
+                cleaned_seg = "\n".join(plain_lines).strip()
+                if cleaned_seg:
+                    out_parts.append(cleaned_seg)
+
+        full_text = re.sub(r"\n{3,}", "\n\n", "\n\n".join(out_parts)).strip()
         spoken = str(result.get("spoken_summary") or "").strip()
-        direct = full_text.splitlines()[0] if full_text else (spoken or "Done.")
+        direct = spoken or (full_text.splitlines()[0] if full_text else "Done.")
         entry = {
             "question": question,
             "direct_answer": direct,
@@ -694,7 +717,7 @@ class NovaRuntime:
         if not att_ids and self._is_duplicate_request(text):
             return {"ok": True, "duplicate": True, "exit": False}
         is_sleep = match_sleep_phrase(text)
-        if not is_sleep:
+        if not is_sleep and not self._meet_mode:
             self.wake.touch_session(reason="chat")
         if self._meet_mode:
             event_bus.emit("meet_question", {"question": text, "reason": "chat"})
@@ -902,6 +925,34 @@ class NovaRuntime:
             srv = self._uvicorn_server
             if srv is not None:
                 srv.should_exit = True
+
+    def immediate_shutdown(self, *, exit_process: bool = True) -> None:
+        with self._shutdown_lock:
+            if self._shutdown_once.is_set():
+                return
+            self._shutdown_requested.set()
+        self._meet_mode = False
+        try:
+            self.audio.set_silent_mode(True)
+            self.audio.stop_speaking(silent=True)
+        except Exception:
+            pass
+        self.shutdown()
+        win = self._webview_window
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()
+            if sys.stderr is not None:
+                sys.stderr.flush()
+        except Exception:
+            pass
+        if exit_process:
+            os._exit(0)
 
     def request_shutdown(self) -> None:
         with self._shutdown_lock:

@@ -37,6 +37,7 @@ from local_composer import (
     build_bundle_from_snippets,
     compose_doc_markdown,
     compose_meet_answer,
+    compose_meet_code_answer,
     compose_qa_answer,
     compose_txt_note,
     is_local_compose_only,
@@ -3221,6 +3222,70 @@ class AgentRouter:
         self._record_tool("research_retrieval", "ok", f"{len(bundle.get('facts', []))} facts, {len(bundle.get('sources', []))} sources")
         return bundle
 
+    def _is_self_knowledge_question(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").lower()).strip(" .!?")
+        if not low:
+            return False
+        return bool(re.search(
+            r"\b(?:what\s+is\s+(?:n\.?o\.?v\.?a\.?)|who\s+are\s+you|about\s+(?:n\.?o\.?v\.?a\.?|yourself)|your\s+meet\s+mode|how\s+does\s+(?:your\s+|n\.?o\.?v\.?a\.?'?s?\s+)?meet\s+mode\s+work|which\s+modules\s+do\s+you\s+have|what\s+modules\s+do\s+you\s+have|your\s+architecture|your\s+tech\s+stack|what\s+tech\s+stack\s+are\s+you\s+built\s+on|how\s+do\s+you\s+control\s+the\s+tv|what\s+features\s+do\s+you\s+have|how\s+do\s+you\s+work)\b",
+            low,
+        ))
+
+    def _answer_self_knowledge(self, question: str) -> Dict[str, Any]:
+        low = (question or "").lower()
+        existing_mods = sorted(p.name for p in BASE_DIR.glob("*.py"))
+        existing_pyw = sorted(p.name for p in BASE_DIR.glob("*.pyw"))
+        all_mods = existing_pyw + existing_mods
+
+        if "meet" in low:
+            direct = "N.O.V.A.'s silent Meet Mode captures live meeting/mic questions, suppresses all TTS, and shows answers on a dedicated always-on-top overlay."
+            bullets = [
+                "meet_listener.py: Captures Windows WASAPI loopback audio plus default microphone fallback, detects questions, and deduplicates overlapping speech.",
+                "meet_overlay.py: Dedicated frameless, always-on-top Tkinter/Win32 overlay with scrollable tables, monospace code blocks (with Copy), CT click-through toggle (Ctrl+Alt+C), and immediate OFF shutdown.",
+                "local_composer.py + agent_router.py: Assembles concise answers, comparison tables, code blocks, and self-knowledge locally without speaking aloud.",
+            ]
+        elif "tv" in low:
+            direct = "N.O.V.A. controls your Samsung Smart TV on the local Wi-Fi network via home_controller.py using samsungtvws."
+            bullets = [
+                "home_controller.py: Loads TV IP/MAC/HDMI config from .env with an absolute tv_token.txt path.",
+                "Supports Wake-on-LAN power on, volume/mute, HDMI source switching, and direct REST app-ID probing/launching for Prime Video, Netflix, YouTube, and Spotify.",
+                "agent_router.py: Parses natural-language laptop, TV, or dual-device commands and emits per-device status cards.",
+            ]
+        elif "tech stack" in low or "built on" in low:
+            direct = "N.O.V.A. is a local-first Windows desktop AI built with Python 3.14, FastAPI/WebSockets, pywebview, Tkinter/Win32 overlays, and Gemini API."
+            bullets = [
+                "Backend & UI: nova_server.py (FastAPI + WebSocket), ui/ HUD (HTML/CSS/JS), pywebview shell, and meet_overlay.py (Tkinter + Win32).",
+                "Voice & Audio: PyAudioWPatch (WASAPI + loopback), SpeechRecognition (en-IN/hi-IN), edge-tts (Indian/Hinglish), pygame-ce, and music_engine.py.",
+                "Automation & Storage: SQLite (nova_store.py), python-docx, openpyxl, samsungtvws, pycaw, and research_cache/ JSON cache.",
+            ]
+        elif "module" in low or "architecture" in low:
+            shown = ", ".join(all_mods[:18])
+            direct = f"N.O.V.A. consists of {len(all_mods)} Python modules in C:\\Users\\Yash Tiwari\\Desktop\\NOVA."
+            bullets = [
+                f"Active modules: {shown}",
+                "Core loop: nova_core.pyw -> nova_server.py -> agent_router.py -> local_composer.py / platform_executor.py / auto_fixer.py.",
+                "Peripherals & helpers: meet_listener.py, meet_overlay.py, home_controller.py, media_controller.py, mail_assistant.py, audio_engine.py, wake_listener.py.",
+            ]
+        else:
+            direct = "N.O.V.A. is a local-first Jarvis-grade Windows desktop AI assistant built by Yash Tiwari with voice/HUD controls, silent Meet co-pilot, local document/Excel/code generation, and smart TV/mail control."
+            bullets = [
+                "Voice & Silent Meet: wake_listener.py, audio_engine.py, meet_listener.py, meet_overlay.py.",
+                "Productivity & Local Compose: local_composer.py, platform_executor.py, auto_fixer.py, local_checks.py, screen_doc_helper.py.",
+                "Devices, Media & Mail: home_controller.py, media_controller.py, music_engine.py, mail_assistant.py, nova_store.py.",
+            ]
+
+        full_text = direct + "\n\n" + "\n".join(f"- {b}" for b in bullets)
+        return {
+            "question": question,
+            "direct_answer": direct,
+            "full_text": full_text,
+            "bullets": bullets,
+            "visual_context": "",
+            "pipeline_tag": "[LOCAL SELF-KNOWLEDGE]",
+            "cache_hit": False,
+            "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
+        }
+
     def handle_meet_question(
         self,
         question: str,
@@ -3233,6 +3298,37 @@ class AgentRouter:
         q = (question or "").strip()
         if not q:
             return {"ok": False, "error": "empty_question"}
+
+        if self._is_self_knowledge_question(q):
+            entry = self._answer_self_knowledge(q)
+            entry["reason"] = reason
+            entry["silent"] = True
+            self._record_tool("self_knowledge", "ok", "Answered locally from project structure")
+            event_bus.emit("meet_answer", entry)
+            return {"ok": True, "answer": entry}
+
+        is_code_q = self._is_code_request(q) or bool(re.search(
+            r"\b(?:write\s+(?:a\s+)?(?:java|python|c\+\+|c#|c|javascript|js|ts|sql|html|css|kotlin|go|rust)?\s*(?:code|program|function|script|query|algorithm)|program\s+for|code\s+for|sql\s+query|binary\s+search|bubble\s+sort|linked\s+list)\b",
+            q,
+            re.IGNORECASE,
+        ))
+        if is_code_q and self.client is not None:
+            try:
+                code_prompt = (
+                    f"Request: {q}\n"
+                    "Return the COMPLETE runnable code inside ONE properly indented fenced Markdown code block (```<lang> ... ```).\n"
+                    "Then add a concise 2-3 line explanation in clean English, and mention Time/Space complexity if relevant.\n"
+                    "Never truncate code. Never mix Hinglish."
+                )
+                raw_code, used_m = self._gemini_text(code_prompt, max_tokens=4096, temperature=0.15, tag="meet_code")
+                if used_m != "cancelled" and raw_code:
+                    entry = compose_meet_code_answer(q, raw_code)
+                    entry["reason"] = reason
+                    entry["silent"] = True
+                    event_bus.emit("meet_answer", entry)
+                    return {"ok": True, "answer": entry}
+            except Exception as exc:
+                event_bus.log("WARNING", "meet_copilot", f"Meet code generation failed: {exc}")
 
         ocr_txt = ""
         if ocr_override is not None:
@@ -4841,6 +4937,10 @@ class AgentRouter:
                         raw_reply, used_model = self._call_gemini_code(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
                     elif turn_attachments and not self._needs_live_grounding(text):
                         raw_reply, used_model = self._call_gemini_multimodal(text, turn_attachments)
+                    elif self._is_self_knowledge_question(text):
+                        sk = self._answer_self_knowledge(text)
+                        raw_reply = f"`[LOCAL SELF-KNOWLEDGE]`\n\n{sk['full_text']}\n\nSPOKEN: {sk['direct_answer']}"
+                        used_model = "local_self_knowledge"
                     elif self._needs_live_grounding(text) or (is_local_compose_only() and self._is_factual_qa(text)):
                         raw_reply, used_model = self._call_gemini_grounded(text, req_id=my_req_id, cancel_evt=my_cancel_evt)
                     else:

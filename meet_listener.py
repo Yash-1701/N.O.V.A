@@ -185,7 +185,7 @@ class MeetListener:
             return {"accepted": False, "reason": "duplicate", "text": clean}
         event_bus.emit("meet_question", {"question": clean, "reason": reason})
         if self._on_question is not None:
-            threading.Thread(target=self._on_question, args=(clean, reason), daemon=True).start()
+            threading.Thread(target=self._on_question, args=(clean, reason), daemon=True, name="meet-qa").start()
         return {"accepted": True, "reason": reason, "text": clean}
 
     def _transcribe_pcm(self, raw_bytes: bytes, channels: int, rate: int) -> str:

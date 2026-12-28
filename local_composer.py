@@ -841,3 +841,50 @@ def compose_meet_answer(
         "cache_hit": bool(bundle.get("cache_hit")),
         "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
     }
+
+def compose_meet_code_answer(question: str, raw_response: str) -> Dict[str, Any]:
+    raw = (raw_response or "").strip()
+    fence_re = re.compile(r"```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)```")
+    blocks: List[Tuple[str, str]] = []
+    prose_parts: List[str] = []
+    pos = 0
+    for m in fence_re.finditer(raw):
+        before = raw[pos : m.start()].strip()
+        if before:
+            prose_parts.append(before)
+        lang = (m.group(1) or "code").strip().lower()
+        code = m.group(2).rstrip("\r\n")
+        if code.strip():
+            blocks.append((lang, code))
+        pos = m.end()
+    tail = raw[pos:].strip()
+    if tail:
+        prose_parts.append(tail)
+
+    explanation_lines: List[str] = []
+    for seg in prose_parts:
+        for ln in seg.splitlines():
+            clean_ln = re.sub(r"\*\*([^*]+)\*\*", r"\1", ln.strip())
+            if clean_ln and not clean_ln.upper().startswith(("SPOKEN:", "SUGGESTIONS:")):
+                explanation_lines.append(clean_ln)
+
+    parts: List[str] = []
+    for lang, code in blocks:
+        parts.append(f"```{lang}\n{code}\n```")
+    if explanation_lines:
+        if parts:
+            parts.append("")
+        parts.extend(explanation_lines[:6])
+    full_text = "\n".join(parts).strip() or raw
+    direct = explanation_lines[0] if explanation_lines else (f"Complete {blocks[0][0].upper()} code ready." if blocks else "Code response ready.")
+    return {
+        "question": (question or "").strip(),
+        "direct_answer": direct[:220],
+        "full_text": full_text,
+        "bullets": [l.lstrip("-*• ").strip() for l in explanation_lines if l.lstrip().startswith(("-", "*", "•"))],
+        "visual_context": "",
+        "code_blocks": [{"lang": l, "code": c} for l, c in blocks],
+        "pipeline_tag": PIPELINE_TAG,
+        "cache_hit": False,
+        "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
+    }

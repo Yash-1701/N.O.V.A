@@ -59,7 +59,7 @@ def _compute_overlay_rect(
     y = max(top + 8, min(y, bottom - h - 8))
     return int(x), int(y), int(w), int(h)
 
-def _parse_rich_blocks(text: str) -> List[Dict[str, Any]]:
+def _parse_prose_and_table_blocks(text: str) -> List[Dict[str, Any]]:
     blocks: List[Dict[str, Any]] = []
     lines = (text or "").splitlines()
     i = 0
@@ -110,17 +110,36 @@ def _parse_rich_blocks(text: str) -> List[Dict[str, Any]]:
         i += 1
     return blocks
 
+def _parse_rich_blocks(text: str) -> List[Dict[str, Any]]:
+    raw = text or ""
+    blocks: List[Dict[str, Any]] = []
+    fence_re = re.compile(r"```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*?)```")
+    pos = 0
+    for m in fence_re.finditer(raw):
+        if m.start() > pos:
+            blocks.extend(_parse_prose_and_table_blocks(raw[pos : m.start()]))
+        lang = (m.group(1) or "code").strip().lower()
+        code = m.group(2).rstrip("\r\n")
+        if code.strip():
+            blocks.append({"type": "code", "lang": lang, "code": code})
+        pos = m.end()
+    if pos < len(raw):
+        blocks.extend(_parse_prose_and_table_blocks(raw[pos:]))
+    return blocks
+
 class MeetOverlay:
 
     def __init__(
         self,
         *,
         on_exit: Optional[Callable[[], None]] = None,
+        on_shutdown: Optional[Callable[[], None]] = None,
         width: int = 440,
         height: int = 240,
         corner: str = "top-right",
     ) -> None:
         self._on_exit = on_exit
+        self._on_shutdown = on_shutdown
         self._base_width = width
         self._width = width
         self._height = height
@@ -242,9 +261,16 @@ class MeetOverlay:
 
     def _exit_ui(self) -> None:
         if self._on_exit is not None:
-            threading.Thread(target=self._on_exit, daemon=True).start()
+            threading.Thread(target=self._on_exit, daemon=True, name="meet-exit").start()
         else:
             self.hide()
+
+    def _shutdown_ui(self) -> None:
+        event_bus.log("INFO", "meet_overlay", "Immediate Shutdown triggered from Meet overlay.")
+        if self._on_shutdown is not None:
+            threading.Thread(target=self._on_shutdown, daemon=True, name="meet-shutdown").start()
+        else:
+            self.destroy()
 
     def _compose_body_string(self) -> str:
         full_txt = (self._last_full_text or "").strip()
@@ -263,15 +289,19 @@ class MeetOverlay:
 
     def _fit_geometry_for_blocks(self, blocks: List[Dict[str, Any]]) -> Tuple[int, int]:
         has_table = any(b.get("type") == "table" for b in blocks)
+        has_code = any(b.get("type") == "code" for b in blocks)
         left, top, right, bottom = _get_primary_work_area()
-        target_w = 560 if has_table else self._base_width
+        target_w = 580 if has_code else (560 if has_table else self._base_width)
         target_w = min(target_w, max(320, right - left - 16))
-        max_h = max(260, int((bottom - top) * 0.68))
+        max_h = max(260, int((bottom - top) * 0.7))
 
         est_h = 84
         for b in blocks:
             bt = b.get("type")
-            if bt == "table":
+            if bt == "code":
+                n_lines = max(3, len(str(b.get("code") or "").splitlines()))
+                est_h += 38 + min(26, n_lines) * 14 + 18
+            elif bt == "table":
                 est_h += 34 + (len(b.get("rows") or []) * 34) + 10
             elif bt == "heading":
                 est_h += 24
@@ -324,6 +354,79 @@ class MeetOverlay:
                 mk.pack(side="left", anchor="n")
                 tx = tk.Label(row, text=str(b.get("text") or ""), bg="#0b1021", fg="#e2e8f0", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=inner_w - 28)
                 tx.pack(side="left", fill="x", expand=True)
+            elif bt == "code":
+                lang = str(b.get("lang") or "code").upper()
+                code_str = str(b.get("code") or "")
+                code_box = tk.Frame(self._content_frame, bg="#020617", highlightbackground="#334155", highlightthickness=1)
+                code_box.pack(fill="x", pady=(5, 6))
+
+                c_head = tk.Frame(code_box, bg="#0f172a", padx=6, pady=3)
+                c_head.pack(fill="x")
+                tk.Label(c_head, text=lang, bg="#0f172a", fg="#67e8f9", font=("Consolas", 8, "bold")).pack(side="left")
+
+                def _make_copy(val: str, btn_ref: Any) -> Callable[[], None]:
+                    def _do_copy() -> None:
+                        if self._root is not None:
+                            try:
+                                self._root.clipboard_clear()
+                                self._root.clipboard_append(val)
+                                self._root.update_idletasks()
+                                btn_ref.configure(text="Copied!")
+                                self._root.after(1200, lambda: btn_ref.configure(text="Copy") if btn_ref.winfo_exists() else None)
+                            except Exception:
+                                pass
+                    return _do_copy
+
+                copy_btn = tk.Button(
+                    c_head,
+                    text="Copy",
+                    bg="#1e293b",
+                    fg="#e2e8f0",
+                    activebackground="#0284c7",
+                    activeforeground="#ffffff",
+                    relief="flat",
+                    bd=0,
+                    padx=7,
+                    pady=1,
+                    font=("Consolas", 7, "bold"),
+                    cursor="hand2",
+                )
+                copy_btn.configure(command=_make_copy(code_str, copy_btn))
+                copy_btn.pack(side="right")
+
+                code_inner = tk.Frame(code_box, bg="#020617")
+                code_inner.pack(fill="both", expand=True)
+                n_lines = max(3, min(20, len(code_str.splitlines())))
+                hsb = tk.Scrollbar(code_inner, orient="horizontal", bg="#1e293b", troughcolor="#020617", width=8)
+                hsb.pack(side="bottom", fill="x")
+                vsb = tk.Scrollbar(code_inner, orient="vertical", bg="#1e293b", troughcolor="#020617", width=8)
+                vsb.pack(side="right", fill="y")
+                c_text = tk.Text(
+                    code_inner,
+                    wrap="none",
+                    height=n_lines,
+                    bg="#020617",
+                    fg="#e2e8f0",
+                    font=("Cascadia Mono", 8),
+                    relief="flat",
+                    bd=0,
+                    padx=6,
+                    pady=5,
+                    highlightthickness=0,
+                    xscrollcommand=hsb.set,
+                    yscrollcommand=vsb.set,
+                )
+                c_text.pack(side="left", fill="both", expand=True)
+                hsb.configure(command=c_text.xview)
+                vsb.configure(command=c_text.yview)
+                c_text.insert("1.0", code_str)
+                c_text.configure(state="disabled")
+                if self._canvas is not None:
+                    def _code_wheel(ev: Any, w_ref: Any = c_text) -> str:
+                        if not self._clickthrough:
+                            w_ref.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+                        return "break"
+                    c_text.bind("<MouseWheel>", _code_wheel)
             elif bt == "table":
                 headers = list(b.get("headers") or [])
                 rows = list(b.get("rows") or [])
@@ -447,6 +550,23 @@ class MeetOverlay:
             title_lbl.pack(side="left")
             title_lbl.bind("<Button-1>", self._on_drag_start)
             title_lbl.bind("<B1-Motion>", self._on_drag_motion)
+
+            off_btn = tk.Button(
+                head,
+                text="OFF",
+                command=self._shutdown_ui,
+                bg="#991b1b",
+                fg="#fecaca",
+                activebackground="#dc2626",
+                activeforeground="#ffffff",
+                relief="flat",
+                bd=0,
+                padx=6,
+                pady=1,
+                font=("Consolas", 8, "bold"),
+                cursor="hand2",
+            )
+            off_btn.pack(side="right", padx=(4, 0))
 
             exit_btn = tk.Button(
                 head,

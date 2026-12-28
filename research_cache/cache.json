@@ -157,5 +157,286 @@
       "retrieval_source": "gemini-3.5-flash-lite+research_facts",
       "fetched_at": "2026-12-28 19:56"
     }
+  },
+  "qa 0 difference between ram and rom answer stric::c61f79692d761f51": {
+    "query": "qa::0::difference between RAM and ROM\nAnswer strictly in clean professional English only (never mix Hinglish inside answers or comparison tables).",
+    "ts": 1798468146.3356452,
+    "fetched_at": "2026-12-28 19:59",
+    "bundle": {
+      "title": "Difference Between RAM and ROM",
+      "query": "difference between RAM and ROM\nAnswer strictly in clean professional English only (never mix Hinglish inside answers or comparison tables).",
+      "direct_answer": "RAM is volatile memory used for temporary data storage during active processing, whereas ROM is non-volatile memory used for permanent storage of essential system instructions.",
+      "facts": [
+        "RAM allows both read and write operations.",
+        "ROM is primarily a read-only memory type with restricted write cycles.",
+        "Data in RAM is lost when the power is turned off.",
+        "Data in ROM is retained permanently even without power."
+      ],
+      "definitions": [
+        {
+          "term": "RAM",
+          "definition": "Random Access Memory is high-speed volatile memory that temporarily stores data currently in use by the CPU."
+        },
+        {
+          "term": "ROM",
+          "definition": "Read-Only Memory is non-volatile storage that permanently holds firmware and boot-up instructions required by the computer."
+        }
+      ],
+      "comparison": {
+        "left": "RAM",
+        "right": "ROM",
+        "rows": [
+          {
+            "aspect": "Volatility",
+            "left": "Volatile (loses data on power loss)",
+            "right": "Non-volatile (retains data without power)"
+          },
+          {
+            "aspect": "Primary Function",
+            "left": "Stores active data and currently running programs",
+            "right": "Stores firmware and system boot instructions"
+          },
+          {
+            "aspect": "Speed",
+            "left": "Extremely fast read and write speeds",
+            "right": "Slower read speeds compared to RAM"
+          },
+          {
+            "aspect": "Capacity",
+            "left": "Typically ranges from 8GB to 64GB or more in modern systems",
+            "right": "Typically ranges from 4MB to 8MB for BIOS/UEFI chips"
+          }
+        ]
+      },
+      "metrics": [],
+      "entities": [
+        "RAM",
+        "ROM",
+        "CPU",
+        "BIOS"
+      ],
+      "dates": [],
+      "sections": [],
+      "sources": [
+        {
+          "title": "Computer Hardware Memory Architecture Standards",
+          "url": "https://example.com/ram-vs-rom",
+          "date": "2026-01-01"
+        }
+      ],
+      "retrieval_source": "gemini-3.5-flash-lite+research_facts",
+      "fetched_at": "2026-12-28 19:59"
+    }
+  },
+  "qa 0 nova difference between bioluminescence ans::f6701f688fe7764f": {
+    "query": "qa::0::Nova difference between bioluminescence\nAnswer strictly in clean professional English only (never mix Hinglish inside answers or comparison tables).",
+    "ts": 1798468178.921446,
+    "fetched_at": "2026-12-28 19:59",
+    "bundle": {
+      "title": "Nova vs Bioluminescence",
+      "query": "Nova difference between bioluminescence\nAnswer strictly in clean professional English only (never mix Hinglish inside answers or comparison tables).",
+      "direct_answer": "A nova is a catastrophic astronomical outburst caused by a thermonuclear explosion on a white dwarf star, whereas bioluminescence is a biochemical process where living organisms produce and emit light.",
+      "facts": [
+        "Novas occur in binary star systems containing a white dwarf and a companion star.",
+        "Bioluminescence is catalyzed by the enzyme luciferase acting on a substrate called luciferin.",
+        "A nova creates a temporary, massive increase in stellar brightness visible from Earth.",
+        "Bioluminescence is commonly found in marine organisms such as deep-sea fish, squid, and dinoflagellates."
+      ],
+      "definitions": [
+        {
+          "term": "Nova",
+          "definition": "A transient astronomical event that causes the sudden appearance of a bright, seemingly new star before slowly fading over weeks or months."
+        },
+        {
+          "term": "Bioluminescence",
+          "definition": "The production and emission of light by a living organism as the result of a chemical reaction."
+        }
+      ],
+      "comparison": {
+        "left": "Nova",
+        "right": "Bioluminescence",
+        "rows": [
+          {
+            "aspect": "Domain",
+            "left": "Astrophysics and Astronomy",
+            "right": "Biology and Biochemistry"
+          },
+          {
+            "aspect": "Source of Light",
+            "left": "Thermonuclear fusion on a stellar surface",
+            "right": "Enzyme-catalyzed chemical reaction within living tissue"
+          },
+          {
+            "aspect": "Scale",
+            "left": "Interstellar, spanning light-years",
+            "right": "Microscopic to organism scale"
+          },
+          {
+            "aspect": "Primary Function",
+            "left": "Natural consequence of stellar mass transfer and explosion",
+            "right": "Adaptation for communication, predation, or defense"
+          }
+        ]
+      },
+      "metrics": [],
+      "entities": [
+        "White Dwarf",
+        "Luciferase",
+        "Luciferin",
+        "Dinoflagellate"
+      ],
+      "dates": [],
+      "sections": [],
+      "sources": [
+        {
+          "title": "NASA Science: Novae",
+          "url": "https://science.nasa.gov/",
+          "date": "2026-01-01"
+        },
+        {
+          "title": "National Geographic: Bioluminescence",
+          "url": "https://www.nationalgeographic.com/",
+          "date": "2026-01-01"
+        }
+      ],
+      "retrieval_source": "gemini-3.5-flash-lite+research_facts",
+      "fetched_at": "2026-12-28 19:59"
+    }
+  },
+  "qa 0 what is bioluminescence difference between ::5eb50c227e611af1": {
+    "query": "qa::0::what is bioluminescence difference between Biomass",
+    "ts": 1798468193.1266284,
+    "fetched_at": "2026-12-28 19:59",
+    "bundle": {
+      "title": "Bioluminescence vs. Biomass",
+      "query": "what is bioluminescence difference between Biomass",
+      "direct_answer": "Bioluminescence is the biological production of light through chemical reactions, whereas biomass is the total mass of living or recently living organisms in a given area or ecosystem.",
+      "facts": [
+        "Bioluminescence results from a chemiluminescence reaction involving a luciferin substrate and a luciferase enzyme.",
+        "Biomass represents the total quantity of organic matter, often measured as dry weight or carbon content.",
+        "Bioluminescence is a physiological process used for signaling, defense, or predation.",
+        "Biomass is a quantitative measure used to assess energy flow and productivity in ecosystems."
+      ],
+      "definitions": [
+        {
+          "term": "Bioluminescence",
+          "definition": "The biochemical emission of light by living organisms."
+        },
+        {
+          "term": "Biomass",
+          "definition": "The total mass of organisms in a given area or volume."
+        }
+      ],
+      "comparison": {
+        "left": "Bioluminescence",
+        "right": "Biomass",
+        "rows": [
+          {
+            "aspect": "Nature",
+            "left": "Biological process",
+            "right": "Physical quantity"
+          },
+          {
+            "aspect": "Measurement",
+            "left": "Photons/Luminance",
+            "right": "Mass/Weight"
+          },
+          {
+            "aspect": "Primary Function",
+            "left": "Communication and survival",
+            "right": "Energy storage and ecosystem structure"
+          }
+        ]
+      },
+      "metrics": [
+        {
+          "label": "Bioluminescence",
+          "value": "Photons per second",
+          "context": "Measurement of light intensity emitted by an organism."
+        },
+        {
+          "label": "Biomass",
+          "value": "Kilograms per square meter",
+          "context": "Standard unit for measuring organic density in an ecosystem."
+        }
+      ],
+      "entities": [
+        "Organism",
+        "Luciferin",
+        "Luciferase",
+        "Ecosystem"
+      ],
+      "dates": [],
+      "sections": [],
+      "sources": [
+        {
+          "title": "Wikipedia: Bioluminescence",
+          "url": "https://en.wikipedia.org/wiki/Bioluminescence",
+          "date": "2026"
+        }
+      ],
+      "retrieval_source": "gemini-3.1-flash-lite+research_facts",
+      "fetched_at": "2026-12-28 19:59"
+    }
+  },
+  "qa 0 what is bioluminescence goodbye now::70c2200cb4f45b94": {
+    "query": "qa::0::what is bioluminescence goodbye now",
+    "ts": 1798468217.3277173,
+    "fetched_at": "2026-12-28 20:00",
+    "bundle": {
+      "title": "Bioluminescence",
+      "query": "what is bioluminescence goodbye now",
+      "direct_answer": "Bioluminescence is the biochemical emission of light by living organisms resulting from a chemical reaction involving luciferin and luciferase.",
+      "facts": [
+        "Bioluminescence occurs primarily in marine vertebrates and invertebrates.",
+        "The reaction involves the oxidation of a substrate molecule called luciferin.",
+        "The enzyme luciferase catalyzes the light-emitting reaction.",
+        "Organisms use bioluminescence for camouflage, attraction of prey, or communication."
+      ],
+      "definitions": [
+        {
+          "term": "Bioluminescence",
+          "definition": "The production and emission of light by a living organism through a chemical reaction."
+        }
+      ],
+      "comparison": {
+        "left": "Bioluminescence",
+        "right": "Fluorescence",
+        "rows": [
+          {
+            "aspect": "Energy Source",
+            "left": "Chemical reaction",
+            "right": "Absorption of external light"
+          },
+          {
+            "aspect": "Mechanism",
+            "left": "Internal oxidation",
+            "right": "Re-emission of absorbed photons"
+          }
+        ]
+      },
+      "metrics": [
+        {
+          "label": "Efficiency",
+          "value": "High",
+          "context": "Bioluminescence is often referred to as 'cold light' because it releases very little heat."
+        }
+      ],
+      "entities": [
+        "Luciferin",
+        "Luciferase"
+      ],
+      "dates": [],
+      "sections": [],
+      "sources": [
+        {
+          "title": "Wikipedia: Fluorescence",
+          "url": "https://en.wikipedia.org/wiki/Fluorescence",
+          "date": "2026-12-28"
+        }
+      ],
+      "retrieval_source": "gemini-3.1-flash-lite+research_facts",
+      "fetched_at": "2026-12-28 20:00"
+    }
   }
 }

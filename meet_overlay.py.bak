@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import queue
+import re
 import sys
 import threading
 import time
@@ -58,19 +59,74 @@ def _compute_overlay_rect(
     y = max(top + 8, min(y, bottom - h - 8))
     return int(x), int(y), int(w), int(h)
 
+def _parse_rich_blocks(text: str) -> List[Dict[str, Any]]:
+    blocks: List[Dict[str, Any]] = []
+    lines = (text or "").splitlines()
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        if s.startswith("|") and i + 1 < len(lines) and re.match(r"^\|[\s:|-]+\|$", lines[i + 1].strip()):
+            headers = [re.sub(r"\*\*([^*]+)\*\*", r"\1", c.strip()) for c in s.strip("|").split("|")]
+            rows: List[List[str]] = []
+            i += 2
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                r_raw = lines[i].strip()
+                if not re.match(r"^\|[\s:|-]+\|$", r_raw):
+                    cells = [re.sub(r"\*\*([^*]+)\*\*", r"\1", c.strip()) for c in r_raw.strip("|").split("|")]
+                    rows.append([cells[c_idx] if c_idx < len(cells) else "" for c_idx in range(len(headers))])
+                i += 1
+            blocks.append({"type": "table", "headers": headers, "rows": rows})
+            continue
+        if re.match(r"^\|[\s:|-]+\|$", s):
+            i += 1
+            continue
+        m_h = re.match(r"^#{1,3}\s+(.+)$", s)
+        if m_h:
+            blocks.append({"type": "heading", "text": re.sub(r"\*\*([^*]+)\*\*", r"\1", m_h.group(1).strip())})
+            i += 1
+            continue
+        m_b = re.match(r"^[-*•]\s+(.+)$", s)
+        if m_b:
+            blocks.append({"type": "bullet", "marker": "•", "text": re.sub(r"\*\*([^*]+)\*\*", r"\1", m_b.group(1).strip())})
+            i += 1
+            continue
+        m_n = re.match(r"^(\d+\.)\s+(.+)$", s)
+        if m_n:
+            blocks.append({"type": "bullet", "marker": m_n.group(1), "text": re.sub(r"\*\*([^*]+)\*\*", r"\1", m_n.group(2).strip())})
+            i += 1
+            continue
+        if s.isupper() and 3 <= len(s) <= 44 and not s.endswith("."):
+            blocks.append({"type": "heading", "text": s})
+            i += 1
+            continue
+        if s.startswith("**") and s.endswith("**") and len(s) > 4:
+            blocks.append({"type": "heading", "text": s[2:-2].strip()})
+            i += 1
+            continue
+        blocks.append({"type": "para", "text": re.sub(r"\*\*([^*]+)\*\*", r"\1", s)})
+        i += 1
+    return blocks
+
 class MeetOverlay:
 
     def __init__(
         self,
         *,
         on_exit: Optional[Callable[[], None]] = None,
-        width: int = 390,
-        height: int = 230,
+        on_shutdown: Optional[Callable[[], None]] = None,
+        width: int = 440,
+        height: int = 240,
         corner: str = "top-right",
     ) -> None:
         self._on_exit = on_exit
+        self._on_shutdown = on_shutdown
+        self._base_width = width
         self._width = width
         self._height = height
+        self._min_height = 200
         self._corner = corner
         self._lock = threading.RLock()
         self._cmd_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -83,14 +139,17 @@ class MeetOverlay:
         self._rect: Tuple[int, int, int, int] = _compute_overlay_rect(width, height, corner)
         self._last_question: str = "Listening silently for meeting questions..."
         self._last_direct: str = ""
+        self._last_full_text: str = ""
         self._last_bullets: List[str] = []
         self._last_ctx: str = ""
+        self._last_blocks: List[Dict[str, Any]] = []
         self._last_hotkey_ts: float = 0.0
         self._drag_off: Tuple[int, int] = (0, 0)
         self._root: Any = None
         self._q_var: Any = None
-        self._d_var: Any = None
-        self._b_var: Any = None
+        self._canvas: Any = None
+        self._content_frame: Any = None
+        self._canvas_win: Any = None
         self._c_var: Any = None
         self._ct_btn: Any = None
 
@@ -185,21 +244,175 @@ class MeetOverlay:
 
     def _exit_ui(self) -> None:
         if self._on_exit is not None:
-            threading.Thread(target=self._on_exit, daemon=True).start()
+            threading.Thread(target=self._on_exit, daemon=True, name="meet-exit").start()
         else:
             self.hide()
+
+    def _shutdown_ui(self) -> None:
+        event_bus.log("INFO", "meet_overlay", "Immediate Shutdown triggered from Meet overlay.")
+        if self._on_shutdown is not None:
+            threading.Thread(target=self._on_shutdown, daemon=True, name="meet-shutdown").start()
+        else:
+            self.destroy()
+
+    def _compose_body_string(self) -> str:
+        full_txt = (self._last_full_text or "").strip()
+        if full_txt:
+            return full_txt
+        parts: List[str] = []
+        if self._last_direct:
+            parts.append(self._last_direct)
+        if self._last_bullets:
+            if parts:
+                parts.append("")
+            for b in self._last_bullets:
+                if b:
+                    parts.append(b if b.lstrip().startswith(("•", "-", "*")) else f"• {b}")
+        return "\n".join(parts).strip() or "Waiting for a question..."
+
+    def _fit_geometry_for_blocks(self, blocks: List[Dict[str, Any]]) -> Tuple[int, int]:
+        has_table = any(b.get("type") == "table" for b in blocks)
+        left, top, right, bottom = _get_primary_work_area()
+        target_w = 560 if has_table else self._base_width
+        target_w = min(target_w, max(320, right - left - 16))
+        max_h = max(260, int((bottom - top) * 0.68))
+
+        est_h = 84
+        for b in blocks:
+            bt = b.get("type")
+            if bt == "table":
+                est_h += 34 + (len(b.get("rows") or []) * 34) + 10
+            elif bt == "heading":
+                est_h += 24
+            elif bt == "bullet":
+                t_len = len(str(b.get("text") or ""))
+                est_h += max(20, ((t_len // 64) + 1) * 17 + 4)
+            else:
+                t_len = len(str(b.get("text") or ""))
+                est_h += max(20, ((t_len // 68) + 1) * 17 + 6)
+        desired_h = max(self._min_height, min(max_h, est_h))
+
+        if self._root is not None:
+            with self._lock:
+                cur_x, cur_y, cur_w, cur_h = self._rect
+            if abs(target_w - cur_w) >= 10 or abs(desired_h - cur_h) >= 12:
+                nx = max(left + 8, min(right - target_w - 18, right - target_w - 8))
+                ny = max(top + 8, min(cur_y, bottom - desired_h - 8))
+                self._root.geometry(f"{target_w}x{desired_h}+{nx}+{ny}")
+                with self._lock:
+                    self._width = target_w
+                    self._height = desired_h
+                    self._rect = (nx, ny, target_w, desired_h)
+        return target_w, desired_h
+
+    def _render_blocks(self, blocks: List[Dict[str, Any]], content_w: int) -> None:
+        if self._content_frame is None:
+            return
+        for child in self._content_frame.winfo_children():
+            child.destroy()
+
+        inner_w = max(260, content_w - 36)
+        for b in blocks:
+            bt = b.get("type")
+            if bt == "heading":
+                lbl = tk.Label(
+                    self._content_frame,
+                    text=str(b.get("text") or ""),
+                    bg="#0b1021",
+                    fg="#67e8f9",
+                    font=("Segoe UI", 9, "bold"),
+                    anchor="w",
+                    justify="left",
+                    wraplength=inner_w,
+                )
+                lbl.pack(fill="x", pady=(6, 2))
+            elif bt == "bullet":
+                row = tk.Frame(self._content_frame, bg="#0b1021")
+                row.pack(fill="x", pady=(1, 2))
+                mk = tk.Label(row, text=str(b.get("marker") or "•"), bg="#0b1021", fg="#c084fc", font=("Segoe UI", 8, "bold"), width=3, anchor="ne")
+                mk.pack(side="left", anchor="n")
+                tx = tk.Label(row, text=str(b.get("text") or ""), bg="#0b1021", fg="#e2e8f0", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=inner_w - 28)
+                tx.pack(side="left", fill="x", expand=True)
+            elif bt == "table":
+                headers = list(b.get("headers") or [])
+                rows = list(b.get("rows") or [])
+                if not headers:
+                    continue
+                n_cols = len(headers)
+                tbl = tk.Frame(self._content_frame, bg="#334155")
+                tbl.pack(fill="x", pady=(5, 6))
+                if n_cols == 3:
+                    col_ws = [int(inner_w * 0.24), int(inner_w * 0.38), int(inner_w * 0.38)]
+                else:
+                    each = max(70, int(inner_w / max(1, n_cols)))
+                    col_ws = [each] * n_cols
+                for c_idx in range(n_cols):
+                    tbl.grid_columnconfigure(c_idx, weight=1 if c_idx > 0 or n_cols != 3 else 0)
+                    h_lbl = tk.Label(
+                        tbl,
+                        text=headers[c_idx],
+                        bg="#0e7490",
+                        fg="#f8fafc",
+                        font=("Segoe UI", 8, "bold"),
+                        anchor="w",
+                        justify="left",
+                        padx=6,
+                        pady=4,
+                        wraplength=max(56, col_ws[c_idx] - 12),
+                    )
+                    h_lbl.grid(row=0, column=c_idx, sticky="nsew", padx=(1 if c_idx == 0 else 0, 1), pady=(1, 1))
+                for r_idx, r_vals in enumerate(rows, start=1):
+                    r_bg = "#0f172a" if r_idx % 2 == 1 else "#131d35"
+                    for c_idx in range(n_cols):
+                        val = r_vals[c_idx] if c_idx < len(r_vals) else ""
+                        fg_col = "#bae6fd" if c_idx == 0 else "#f1f5f9"
+                        font_spec = ("Segoe UI", 8, "bold") if c_idx == 0 else ("Segoe UI", 8)
+                        c_lbl = tk.Label(
+                            tbl,
+                            text=val,
+                            bg=r_bg,
+                            fg=fg_col,
+                            font=font_spec,
+                            anchor="nw",
+                            justify="left",
+                            padx=6,
+                            pady=4,
+                            wraplength=max(56, col_ws[c_idx] - 12),
+                        )
+                        c_lbl.grid(row=r_idx, column=c_idx, sticky="nsew", padx=(1 if c_idx == 0 else 0, 1), pady=(0, 1))
+            else:
+                lbl = tk.Label(
+                    self._content_frame,
+                    text=str(b.get("text") or ""),
+                    bg="#0b1021",
+                    fg="#f8fafc",
+                    font=("Segoe UI", 9),
+                    anchor="w",
+                    justify="left",
+                    wraplength=inner_w,
+                )
+                lbl.pack(fill="x", pady=(2, 3))
+
+        if self._canvas is not None:
+            self._content_frame.update_idletasks()
+            self._canvas.itemconfigure(self._canvas_win, width=max(260, content_w - 30))
+            self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+            self._canvas.yview_moveto(0.0)
 
     def _sync_labels(self) -> None:
         if self._root is None:
             return
         q_txt = self._last_question.replace("\n", " ").strip()
-        if len(q_txt) > 92:
-            q_txt = q_txt[:89] + "..."
+        if len(q_txt) > 96:
+            q_txt = q_txt[:93] + "..."
         self._q_var.set(f"Q: {q_txt}" if q_txt else "Listening silently...")
-        self._d_var.set(self._last_direct or "Waiting for a question...")
-        b_lines = [f"• {b}" for b in self._last_bullets[:3] if b]
-        self._b_var.set("\n".join(b_lines))
-        self._c_var.set(f"Screen: {self._last_ctx[:100]}" if self._last_ctx else "")
+        body_str = self._compose_body_string()
+        blocks = _parse_rich_blocks(body_str)
+        with self._lock:
+            self._last_blocks = blocks
+        tw, _ = self._fit_geometry_for_blocks(blocks)
+        self._render_blocks(blocks, tw)
+        self._c_var.set(f"Screen: {self._last_ctx[:110]}" if self._last_ctx else "")
         if self._ct_btn is not None:
             self._ct_btn.configure(
                 bg="#0284c7" if self._clickthrough else "#1e1b4b",
@@ -244,6 +457,23 @@ class MeetOverlay:
             title_lbl.bind("<Button-1>", self._on_drag_start)
             title_lbl.bind("<B1-Motion>", self._on_drag_motion)
 
+            off_btn = tk.Button(
+                head,
+                text="OFF",
+                command=self._shutdown_ui,
+                bg="#991b1b",
+                fg="#fecaca",
+                activebackground="#dc2626",
+                activeforeground="#ffffff",
+                relief="flat",
+                bd=0,
+                padx=6,
+                pady=1,
+                font=("Consolas", 8, "bold"),
+                cursor="hand2",
+            )
+            off_btn.pack(side="right", padx=(4, 0))
+
             exit_btn = tk.Button(
                 head,
                 text="×",
@@ -278,8 +508,6 @@ class MeetOverlay:
             self._ct_btn = ct_btn
 
             self._q_var = tk.StringVar(value="Q: Listening silently...")
-            self._d_var = tk.StringVar(value="Waiting for a question...")
-            self._b_var = tk.StringVar(value="")
             self._c_var = tk.StringVar(value="")
 
             q_lbl = tk.Label(
@@ -292,31 +520,38 @@ class MeetOverlay:
                 justify="left",
                 wraplength=w - 28,
             )
-            q_lbl.pack(fill="x", pady=(0, 4))
+            q_lbl.pack(fill="x", pady=(0, 5))
 
-            d_lbl = tk.Label(
-                inner,
-                textvariable=self._d_var,
-                bg="#0b1021",
-                fg="#f8fafc",
-                font=("Segoe UI", 9),
-                anchor="w",
-                justify="left",
-                wraplength=w - 28,
-            )
-            d_lbl.pack(fill="x", pady=(0, 4))
+            body_frame = tk.Frame(inner, bg="#0b1021")
+            body_frame.pack(fill="both", expand=True, pady=(0, 3))
 
-            b_lbl = tk.Label(
-                inner,
-                textvariable=self._b_var,
+            sb = tk.Scrollbar(body_frame, orient="vertical", bg="#1e293b", troughcolor="#0b1021", width=10)
+            sb.pack(side="right", fill="y")
+
+            canvas = tk.Canvas(
+                body_frame,
                 bg="#0b1021",
-                fg="#cbd5e1",
-                font=("Segoe UI", 8),
-                anchor="w",
-                justify="left",
-                wraplength=w - 28,
+                highlightthickness=0,
+                bd=0,
+                yscrollcommand=sb.set,
             )
-            b_lbl.pack(fill="x", pady=(0, 2))
+            canvas.pack(side="left", fill="both", expand=True)
+            sb.configure(command=canvas.yview)
+
+            content_frame = tk.Frame(canvas, bg="#0b1021")
+            canvas_win = canvas.create_window((0, 0), window=content_frame, anchor="nw", width=max(260, w - 32))
+
+            def _on_wheel(ev: Any) -> str:
+                if not self._clickthrough:
+                    canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+                return "break"
+
+            content_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+            root.bind("<MouseWheel>", _on_wheel)
+            self._canvas = canvas
+            self._content_frame = content_frame
+            self._canvas_win = canvas_win
+            self._render_blocks([{"type": "para", "text": "Waiting for a question..."}], w)
 
             c_lbl = tk.Label(
                 inner,
@@ -401,6 +636,12 @@ class MeetOverlay:
                         if self._visible:
                             root.lift()
                             root.attributes("-topmost", True)
+                        try:
+                            root.update_idletasks()
+                        except Exception:
+                            pass
+                        if payload == "answer":
+                            event_bus.log("INFO", "meet_overlay", "Updated overlay with answer")
                     elif cmd == "ct":
                         val = bool(payload)
                         with self._lock:
@@ -428,8 +669,9 @@ class MeetOverlay:
             self._ready.set()
         finally:
             self._q_var = None
-            self._d_var = None
-            self._b_var = None
+            self._canvas = None
+            self._content_frame = None
+            self._canvas_win = None
             self._c_var = None
             self._ct_btn = None
             with self._lock:
@@ -467,19 +709,21 @@ class MeetOverlay:
         with self._lock:
             self._last_question = (question or "").strip()
             self._last_direct = "Searching facts silently..."
+            self._last_full_text = ""
             self._last_bullets = []
             self._last_ctx = ""
         if self._thread is not None and self._thread.is_alive():
-            self._cmd_queue.put(("update", None))
+            self._cmd_queue.put(("update", "question"))
 
     def update_answer(self, entry: Dict[str, Any]) -> None:
         with self._lock:
             self._last_question = str(entry.get("question") or self._last_question)
             self._last_direct = str(entry.get("direct_answer") or "")
-            self._last_bullets = [str(b) for b in (entry.get("bullets") or [])[:3]]
+            self._last_full_text = str(entry.get("full_text") or "").strip()
+            self._last_bullets = [str(b) for b in (entry.get("bullets") or [])]
             self._last_ctx = str(entry.get("visual_context") or "")
         if self._thread is not None and self._thread.is_alive():
-            self._cmd_queue.put(("update", None))
+            self._cmd_queue.put(("update", "answer"))
 
     def destroy(self) -> None:
         if self._thread is not None and self._thread.is_alive():
