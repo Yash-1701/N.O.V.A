@@ -653,3 +653,47 @@ def normalize_numeric_sheet(data: Dict[str, Any], fallback_title: str = "Spreads
         "currency_cols": curr_cols,
         "summary": str(data.get("summary") or f"Structured workbook '{title}' assembled locally via openpyxl.").strip(),
     }
+
+def compose_meet_answer(
+    bundle: Dict[str, Any],
+    question: str,
+    *,
+    ocr_context: str = "",
+) -> Dict[str, Any]:
+    direct = str(bundle.get("direct_answer") or "").strip()
+    facts = _dedupe_strings(list(bundle.get("facts") or []))
+    definitions = list(bundle.get("definitions") or [])
+    if not direct and facts:
+        direct = re.sub(r"^\[Wikipedia[^\]]*\]\s*", "", facts[0]).strip()
+    direct_clean = polish_text_locally(direct or "No quick verified answer found.")["polished"]
+
+    bullets: List[str] = []
+    for f in facts:
+        f_clean = re.sub(r"^\[(?:Wikipedia|News)[^\]]*\]\s*", "", f).strip()
+        if not f_clean or f_clean.lower() == direct.lower():
+            continue
+        bullets.append(polish_text_locally(f_clean[:180])["polished"])
+        if len(bullets) >= 4:
+            break
+    if len(bullets) < 2 and definitions:
+        for d in definitions:
+            bullets.append(f"{d['term']}: {d['definition']}"[:180])
+            if len(bullets) >= 4:
+                break
+
+    ctx_snippet = ""
+    if ocr_context and ocr_context.strip():
+        ctx_lines = [ln.strip() for ln in ocr_context.splitlines() if len(ln.strip()) >= 6]
+        ctx_snippet = " | ".join(ctx_lines[:2])[:180]
+
+    sources = _dedupe_sources(list(bundle.get("sources") or []))[:3]
+    return {
+        "question": (question or "").strip(),
+        "direct_answer": direct_clean[:260],
+        "bullets": bullets[:4],
+        "visual_context": ctx_snippet,
+        "sources": sources,
+        "pipeline_tag": PIPELINE_TAG,
+        "cache_hit": bool(bundle.get("cache_hit")),
+        "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
+    }

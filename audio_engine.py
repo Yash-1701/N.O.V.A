@@ -378,6 +378,7 @@ class AudioEngine:
         self._shutdown_event = threading.Event()
         self._speech_enabled = threading.Event()
         self._speech_enabled.set()
+        self._silent_mode = threading.Event()
         self._tts_thread: Optional[threading.Thread] = None
         self._offline_engine: Any = None
         self._current_file: Optional[Path] = None
@@ -603,7 +604,20 @@ class AudioEngine:
         except Exception:
             return None
 
+    def set_silent_mode(self, enabled: bool) -> None:
+        if enabled:
+            self._silent_mode.set()
+            self.stop_speaking(silent=True)
+            event_bus.emit_audio_level("tts", 0.0)
+        else:
+            self._silent_mode.clear()
+
+    def is_silent_mode(self) -> bool:
+        return self._silent_mode.is_set()
+
     def _speak_once(self, gen: int, text: str, save: bool = True) -> None:
+        if self._silent_mode.is_set():
+            return
         spoken = _clean_text_for_speech(text, lang_key=self.active_language)
         if not spoken or self._is_cancelled(gen):
             return
@@ -784,7 +798,12 @@ class AudioEngine:
         interrupt: bool = False,
         on_done: Optional[Callable[[], None]] = None,
     ) -> None:
-        if self._shutdown_event.is_set() or not text or not text.strip():
+        if self._shutdown_event.is_set() or self._silent_mode.is_set() or not text or not text.strip():
+            if on_done is not None:
+                try:
+                    on_done()
+                except Exception:
+                    pass
             return
         if interrupt:
             self.stop_speaking(silent=True)

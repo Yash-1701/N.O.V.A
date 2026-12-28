@@ -1221,8 +1221,8 @@
     });
 
     card.append(head, grid);
-    els.chatFeed.appendChild(card);
-    scrollFeed();
+    els.chatStream.appendChild(card);
+    els.chatStream.scrollTop = els.chatStream.scrollHeight;
   }
 
   function appendMailCards(ev) {
@@ -1287,8 +1287,8 @@
       wrap.append(card);
     });
 
-    els.chatFeed.appendChild(wrap);
-    scrollFeed();
+    els.chatStream.appendChild(wrap);
+    els.chatStream.scrollTop = els.chatStream.scrollHeight;
   }
 
   function appendDeliverableCard(d) {
@@ -1377,6 +1377,92 @@
     els.chatStream.scrollTop = els.chatStream.scrollHeight;
   }
 
+  let _meetActive = false;
+
+  function applyMeetStatus(info) {
+    if (!info) return;
+    _meetActive = Boolean(info.active);
+    const btnMeet = document.getElementById('btn-meet-mode');
+    const btnMiniMeet = document.getElementById('btn-mini-meet');
+    const pillMeet = document.getElementById('pill-meet');
+    const panel = document.getElementById('meet-panel');
+    const list = document.getElementById('meet-answers-list');
+    if (btnMeet) {
+      btnMeet.setAttribute('aria-pressed', _meetActive ? 'true' : 'false');
+      btnMeet.classList.toggle('is-active', _meetActive);
+    }
+    if (btnMiniMeet) btnMiniMeet.classList.toggle('is-active', _meetActive);
+    if (pillMeet) pillMeet.hidden = !_meetActive;
+    if (panel) panel.hidden = !_meetActive && !(list && list.children.length > 0);
+    if (Array.isArray(info.answers) && list) {
+      list.textContent = '';
+      info.answers.forEach(appendMeetAnswer);
+      if (panel) panel.hidden = !_meetActive && !info.answers.length;
+    }
+  }
+
+  function appendMeetAnswer(ans) {
+    if (!ans || !ans.question) return;
+    const panel = document.getElementById('meet-panel');
+    const list = document.getElementById('meet-answers-list');
+    if (!list) return;
+    if (panel) panel.hidden = false;
+
+    const item = document.createElement('div');
+    item.className = 'meet-answer-card';
+    const qEl = document.createElement('div');
+    qEl.className = 'meet-q';
+    qEl.textContent = `Q: ${ans.question}`;
+    const dEl = document.createElement('div');
+    dEl.className = 'meet-direct';
+    dEl.textContent = ans.direct_answer || '';
+    item.append(qEl, dEl);
+
+    if (Array.isArray(ans.bullets) && ans.bullets.length) {
+      const ul = document.createElement('ul');
+      ul.className = 'meet-bullets';
+      ans.bullets.slice(0, 4).forEach((b) => {
+        const li = document.createElement('li');
+        li.textContent = b;
+        ul.appendChild(li);
+      });
+      item.appendChild(ul);
+    }
+    if (ans.visual_context) {
+      const vc = document.createElement('div');
+      vc.className = 'meet-ctx';
+      vc.textContent = `Screen: ${ans.visual_context}`;
+      item.appendChild(vc);
+    }
+    list.prepend(item);
+    while (list.children.length > 15) list.removeChild(list.lastChild);
+  }
+
+  function toggleMeetMode() {
+    fetch('/api/meet/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !_meetActive }),
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d && typeof d.active !== 'undefined') applyMeetStatus(d);
+        if (d && !d.ok && d.error) appendLog({ level: 'ERROR', source: 'meet', message: d.error });
+      })
+      .catch((e) => appendLog({ level: 'ERROR', source: 'meet', message: String(e) }));
+  }
+
+  const btnMeetModeEl = document.getElementById('btn-meet-mode');
+  if (btnMeetModeEl) btnMeetModeEl.addEventListener('click', toggleMeetMode);
+  const btnMiniMeetEl = document.getElementById('btn-mini-meet');
+  if (btnMiniMeetEl) btnMiniMeetEl.addEventListener('click', toggleMeetMode);
+  const btnMeetClearEl = document.getElementById('btn-meet-clear');
+  if (btnMeetClearEl) {
+    btnMeetClearEl.addEventListener('click', () => {
+      fetch('/api/meet/clear', { method: 'POST' }).catch(() => {});
+    });
+  }
+
   function handleEvent(ev) {
     switch (ev.type) {
       case 'snapshot':
@@ -1398,7 +1484,20 @@
         renderActiveContext(ev.active_uploads || []);
         applyMiniMode(Boolean(ev.mini_mode));
         applyWatchStatus(ev.watch);
+        applyMeetStatus(ev.meet);
         break;
+      case 'meet_state':
+        applyMeetStatus(ev);
+        break;
+      case 'meet_answer':
+        appendMeetAnswer(ev);
+        break;
+      case 'meet_answers_cleared': {
+        const list = document.getElementById('meet-answers-list');
+        if (list) list.textContent = '';
+        applyMeetStatus({ active: _meetActive, answers: [] });
+        break;
+      }
       case 'watch_status':
         applyWatchStatus(ev);
         break;

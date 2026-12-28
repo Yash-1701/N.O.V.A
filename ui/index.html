@@ -27,9 +27,13 @@
         <span class="pill pill-accent" id="pill-alerts">Alerts: 0</span>
         <span class="pill" id="pill-spotify">Spotify: fallback</span>
         <span class="pill" id="pill-model">Brain: --</span>
+        <span class="pill pill-meet" id="pill-meet" hidden>MEET (SILENT)</span>
       </div>
 
       <div class="header-actions">
+        <button type="button" class="btn btn-ghost btn-sm btn-meet" id="btn-meet-mode" aria-pressed="false" title="Silent Meet co-pilot (captures meeting audio questions and shows text-only answers)">
+          <span class="meet-dot" aria-hidden="true"></span>Meet
+        </button>
         <button type="button" class="btn btn-ghost btn-sm btn-watch" id="btn-watch-screen" aria-pressed="false" title="Continuously watch scrolling screen for bugs and improvements">
           <span class="watch-dot" aria-hidden="true"></span>Watch <span class="badge" id="watch-count">0</span>
         </button>
@@ -67,6 +71,7 @@
             </div>
           </div>
           <div class="mini-controls" id="mini-controls" aria-label="Mini orb controls">
+            <button type="button" class="mini-btn mini-btn-meet" id="btn-mini-meet" title="Toggle Silent Meet Co-Pilot" aria-label="Toggle Meet Mode">M</button>
             <button type="button" class="mini-btn mini-btn-watch" id="btn-mini-watch" title="Toggle Watch Screen" aria-label="Toggle Watch Screen">0</button>
             <button type="button" class="mini-btn" id="btn-mini-expand" title="Expand to full HUD" aria-label="Expand to full HUD">&#x2922;</button>
             <button type="button" class="mini-btn mini-btn-close" id="btn-mini-close" title="Shutdown N.O.V.A." aria-label="Shutdown N.O.V.A.">&times;</button>
@@ -105,6 +110,14 @@
           <div class="panel-label">ENVIRONMENT &amp; HOME</div>
           <p id="weather-text" class="brief-line">Weather: syncing...</p>
           <p id="home-text" class="brief-line">Smart Home: syncing...</p>
+        </div>
+
+        <div class="meet-panel" id="meet-panel" hidden aria-label="Meet silent answers">
+          <div class="meet-panel-head">
+            <span class="panel-label">MEET ANSWERS (SILENT)</span>
+            <button type="button" class="attach-chip-rm" id="btn-meet-clear" title="Clear Meet answers" aria-label="Clear Meet answers">&times;</button>
+          </div>
+          <div class="meet-answers-list" id="meet-answers-list"></div>
         </div>
       </section>
 

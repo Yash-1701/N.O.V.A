@@ -36,6 +36,7 @@ from local_composer import (
     PIPELINE_TAG,
     build_bundle_from_snippets,
     compose_doc_markdown,
+    compose_meet_answer,
     compose_qa_answer,
     compose_txt_note,
     is_local_compose_only,
@@ -3216,6 +3217,56 @@ class AgentRouter:
         research_cache.set(cache_key, bundle)
         self._record_tool("research_retrieval", "ok", f"{len(bundle.get('facts', []))} facts, {len(bundle.get('sources', []))} sources")
         return bundle
+
+    def handle_meet_question(
+        self,
+        question: str,
+        *,
+        reason: str = "",
+        ocr_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from meet_listener import needs_visual_context
+
+        q = (question or "").strip()
+        if not q:
+            return {"ok": False, "error": "empty_question"}
+
+        ocr_txt = ""
+        if ocr_override is not None:
+            ocr_txt = ocr_override.strip()
+        elif needs_visual_context(q):
+            try:
+                cap = capture_screen_png()
+                png_bytes = cap.get("png_bytes") if isinstance(cap, dict) else None
+                if png_bytes:
+                    loc = run_all_local("screen_ocr", png_bytes)
+                    ocr_txt = (loc.report.extracted_text or "").strip()
+            except Exception as exc:
+                event_bus.log("INFO", "meet_copilot", f"Visual OCR capture skipped: {exc}")
+
+        query_for_research = f"{q}\nScreen context: {ocr_txt[:350]}" if ocr_txt else q
+        try:
+            bundle = self._retrieve_research_bundle(query_for_research, use_grounding=True, doc_mode=False)
+            if bundle.get("cancelled"):
+                return {"ok": False, "cancelled": True}
+            entry = compose_meet_answer(bundle, q, ocr_context=ocr_txt)
+        except Exception as exc:
+            event_bus.log("WARNING", "meet_copilot", f"Meet research failed: {exc}")
+            entry = {
+                "question": q,
+                "direct_answer": f"Could not retrieve facts right now ({type(exc).__name__}).",
+                "bullets": [f"Visual context: {ocr_txt[:140]}"] if ocr_txt else [],
+                "visual_context": ocr_txt[:180],
+                "sources": [],
+                "pipeline_tag": PIPELINE_TAG,
+                "cache_hit": False,
+                "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
+            }
+
+        entry["reason"] = reason
+        entry["silent"] = True
+        event_bus.emit("meet_answer", entry)
+        return {"ok": True, "answer": entry}
 
     def _call_gemini_grounded(
         self,

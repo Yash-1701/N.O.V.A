@@ -23,6 +23,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSock
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from meet_listener import MeetListener
 
 _WS_CLOSE_LIST: List[type] = [WebSocketDisconnect, RuntimeError, ConnectionResetError, BrokenPipeError, OSError]
 try:
@@ -186,6 +187,8 @@ class NovaRuntime:
         )
         capture_controller.bind_audio_context(self.audio, self.wake)
         music_engine.bind_pa_lock(self.audio._pa_lock)
+        self.meet = MeetListener(on_question=self._on_meet_question)
+        self._meet_mode = False
         self._ws_clients: Set[WebSocket] = set()
         self._ws_lock = threading.Lock()
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -470,6 +473,32 @@ class NovaRuntime:
                 event_bus.log("WARNING", "nova_server", "Startup greeting TTS failed", exc)
         return msg
 
+    def _on_meet_question(self, question: str, reason: str) -> None:
+        if not self._meet_mode:
+            return
+        res = self.agent.handle_meet_question(question, reason=reason)
+        if res.get("ok") and res.get("answer"):
+            self.meet.record_answer(res["answer"])
+
+    def set_meet_mode(self, enabled: bool) -> Dict[str, Any]:
+        want = bool(enabled)
+        self._meet_mode = want
+        if want:
+            self.audio.set_silent_mode(True)
+            st = self.meet.start()
+            if not st.get("ok"):
+                self._meet_mode = False
+                self.audio.set_silent_mode(False)
+                return st
+            event_bus.set_state("listening", "MEET (SILENT)")
+            event_bus.log("INFO", "nova_server", "Meet co-pilot mode ENABLED (TTS suppressed).")
+            return {"ok": True, **st, "silent": True}
+        st = self.meet.stop()
+        self.audio.set_silent_mode(False)
+        event_bus.set_state("idle", "Standing by")
+        event_bus.log("INFO", "nova_server", "Meet co-pilot mode DISABLED (TTS restored).")
+        return {"ok": True, **st, "silent": False}
+
     def start_background(self, enable_wake: bool = True) -> None:
         if self._started:
             return
@@ -621,6 +650,7 @@ class NovaRuntime:
             "state_detail": event_bus.state_detail,
             "local_compose_only": is_local_compose_only(),
             "research_cache_entries": research_cache.stats()["entries"],
+            "meet_mode": bool(self._meet_mode),
             "wake_enabled": self.wake.wake_enabled,
             "session": self.wake.get_session_state(),
             "language": self.audio.get_language_state(),
@@ -774,6 +804,12 @@ class NovaRuntime:
             self.wake.stop()
         except Exception as exc:
             print(f"[SHUTDOWN] wake stop error: {exc}")
+
+        try:
+            if hasattr(self, "meet"):
+                self.meet.stop()
+        except Exception as exc:
+            print(f"[SHUTDOWN] meet stop error: {exc}")
 
         try:
             reminder_engine.stop()
@@ -1177,6 +1213,25 @@ async def api_watch_live_alerts(req: WatchLiveAlertsRequest):
 async def api_watch_clear_findings():
     return screen_watcher.clear_findings()
 
+class MeetToggleRequest(BaseModel):
+    enabled: bool = False
+
+@app.get("/api/meet/status")
+async def api_meet_status():
+    rt = get_runtime()
+    return {"ok": True, **rt.meet.get_status(), "answers": rt.meet.get_answers()}
+
+@app.post("/api/meet/toggle")
+async def api_meet_toggle(req: MeetToggleRequest):
+    return get_runtime().set_meet_mode(req.enabled)
+
+@app.post("/api/meet/clear")
+async def api_meet_clear():
+    rt = get_runtime()
+    rt.meet.clear_answers()
+    event_bus.emit("meet_answers_cleared", {})
+    return {"ok": True}
+
 @app.post("/api/window/mini-mode")
 async def api_window_mini_mode(req: MiniModeRequest):
     return get_runtime().set_mini_mode(req.enabled)
@@ -1207,6 +1262,7 @@ async def websocket_endpoint(ws: WebSocket):
         snap["active_uploads"] = rt.agent.get_active_uploads_meta()
         snap["mini_mode"] = bool(rt._mini_mode)
         snap["watch"] = screen_watcher.get_status()
+        snap["meet"] = {**rt.meet.get_status(), "answers": rt.meet.get_answers()}
         if not await _safe_ws_send_text(ws, json.dumps(snap, default=str)):
             return
 
