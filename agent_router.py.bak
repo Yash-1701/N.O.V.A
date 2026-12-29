@@ -21,6 +21,13 @@ from google.genai import types
 
 from audio_engine import LANGUAGE_PROFILES, detect_language_switch, transliterate_devanagari_to_roman
 from auto_fixer import auto_fixer
+from doc_formatter import (
+    build_accounting_xlsx,
+    build_essay_docx,
+    build_letter_docx,
+    build_report_docx,
+    detect_doc_subtype,
+)
 from broadcast_intercom import execute_broadcast
 from capture_controller import capture_controller
 from flash_briefing import (
@@ -1274,32 +1281,35 @@ class AgentRouter:
             )
 
         elif platform_key == "word":
-            if is_local_compose_only() and not is_script:
-                event_bus.set_state("thinking", "Gathering research facts...")
+            doc_subtype = detect_doc_subtype(user_prompt) or "report"
+            if is_local_compose_only() and not is_script and doc_subtype in ("report", "essay", "letter"):
+                event_bus.set_state("thinking", f"Gathering facts for {doc_subtype}...")
                 bundle = self._retrieve_research_bundle(
                     user_prompt,
                     use_grounding=True,
-                    doc_mode=True,
-                    target_pages=max(2, target_pages),
+                    doc_mode=(doc_subtype == "report"),
+                    target_pages=max(3, target_pages) if doc_subtype == "report" else 2,
                     req_id=req_id,
                     cancel_evt=cancel_evt,
                 )
                 if bundle.get("cancelled"):
                     return "", "cancelled"
-                doc_title, assembled_md, assembled_chapters = compose_doc_markdown(bundle, target_pages=max(2, target_pages))
-                deliv = build_docx_file(
-                    doc_title,
-                    assembled_md,
-                    chapters=assembled_chapters or None,
-                    subtitle=f"Compiled Locally from Retrieved Facts ({PIPELINE_TAG})",
-                    filename=doc_title,
-                    output_dir=out_dir,
-                    launch=want_launch,
-                    is_script=False,
-                    target_pages=max(2, target_pages),
-                    pipeline_tag=PIPELINE_TAG,
-                )
-                used_model = f"{bundle.get('retrieval_source', 'research')}+local_compose"
+                if doc_subtype == "essay":
+                    deliv = build_essay_docx(bundle, output_dir=out_dir, launch=want_launch)
+                elif doc_subtype == "letter":
+                    raw_paras = [str(bundle.get("direct_answer") or "")] + [str(f) for f in (bundle.get("facts") or [])[:4]]
+                    deliv = build_letter_docx(
+                        str(bundle.get("title") or user_prompt),
+                        str(bundle.get("title") or user_prompt),
+                        "Dear Sir/Madam,",
+                        [p for p in raw_paras if p.strip()],
+                        output_dir=out_dir,
+                        launch=want_launch,
+                    )
+                else:
+                    deliv = build_report_docx(bundle, output_dir=out_dir, launch=want_launch)
+                deliv["pipeline_tag"] = PIPELINE_TAG
+                used_model = f"{bundle.get('retrieval_source', 'research')}+{doc_subtype}_local"
             elif target_pages > 3:
                 num_sections = max(4, min(18, target_pages if target_pages <= 12 else round(target_pages * 0.7)))
                 words_per_sec = max(300, min(750, round((target_pages * 360) / num_sections)))
@@ -1435,18 +1445,19 @@ class AgentRouter:
                 assets = list(data.get("assets") or [{"category": "Current Assets", "item": "Cash & Bank", "amount": 300000, "notes": "Operating cash"}, {"category": "Current Assets", "item": "Accounts Receivable", "amount": 150000, "notes": "Trade debtors"}, {"category": "Non-Current Assets", "item": "Equipment", "amount": 550000, "notes": "Net of depreciation"}])
                 liabs = list(data.get("liabilities") or [{"category": "Current Liabilities", "item": "Accounts Payable", "amount": 120000, "notes": "Suppliers"}, {"category": "Non-Current Liabilities", "item": "Bank Loan", "amount": 280000, "notes": "Term loan"}])
                 eq = list(data.get("equity") or [{"category": "Equity", "item": "Owner's Capital", "amount": 450000, "notes": "Paid-in capital"}, {"category": "Equity", "item": "Retained Earnings", "amount": 150000, "notes": "Accumulated profit"}])
-                deliv = build_balance_sheet_xlsx(
+                deliv = build_accounting_xlsx(
                     str(data.get("title") or "Sample Balance Sheet"),
-                    str(data.get("as_of") or ""),
-                    assets,
-                    liabs,
-                    eq,
+                    mode="balance_sheet",
+                    as_of=str(data.get("as_of") or ""),
+                    assets=assets,
+                    liabilities=liabs,
+                    equity=eq,
+                    is_sample=True,
                     filename=str(data.get("filename") or "Balance_Sheet.xlsx"),
                     output_dir=out_dir,
                     launch=want_launch,
-                    pipeline_tag=PIPELINE_TAG if is_local_compose_only() else "",
-                    summary=str(data.get("summary") or ""),
                 )
+                deliv["pipeline_tag"] = PIPELINE_TAG if is_local_compose_only() else ""
             else:
                 gen_prompt = (
                     f"Generate a realistic, well-structured Excel spreadsheet dataset for: {user_prompt}\n"

@@ -575,8 +575,10 @@ def _build_section_markdown(sec: Dict[str, Any], bundle: Dict[str, Any]) -> str:
     table = sec.get("table") if isinstance(sec.get("table"), dict) else None
 
     if callout:
-        lines.append(f"> **Key Takeaway:** {callout}")
-        lines.append("")
+        clean_co = re.sub(r"^(?:Key\s+Takeaway|Executive\s+Summary)\s*:\s*", "", callout, flags=re.IGNORECASE).strip()
+        if clean_co:
+            lines.append(clean_co)
+            lines.append("")
 
     if bullets:
         lines.append("## Key Facts & Analysis")
@@ -618,7 +620,7 @@ def compose_doc_markdown(
     if sections:
         ov_lines: List[str] = []
         if direct:
-            ov_lines.append(f"> **Executive Summary:** {direct}")
+            ov_lines.append(direct)
             ov_lines.append("")
         if facts:
             ov_lines.append("## Core Findings")
@@ -668,7 +670,7 @@ def compose_doc_markdown(
 
     md_lines: List[str] = []
     if direct:
-        md_lines.append(f"> **Overview:** {direct}")
+        md_lines.append(direct)
         md_lines.append("")
     if facts:
         md_lines.append("## Key Facts")
@@ -709,7 +711,6 @@ def compose_txt_note(bundle: Dict[str, Any]) -> str:
     lines = [
         title.upper(),
         "=" * min(60, len(title)),
-        f"Pipeline: {PIPELINE_TAG}",
         "",
     ]
     if bundle.get("direct_answer"):

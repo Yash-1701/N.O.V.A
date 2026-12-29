@@ -508,3 +508,57 @@ Direct use of automatic function calling (AFC) in Models.generate_content is not
 [15:35:03] [INFO] [music_engine] Music engine shut down cleanly.
 [15:35:03] [INFO] [wake_listener] Wake listener stopped cleanly.
 [15:35:03] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-29 15:40:27] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[15:40:29] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[15:40:29] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[15:40:32] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good afternoon, Boss. How is your day going?
+[15:40:55] [INFO] [wake_listener] One-shot wake command captured: 'write a report on Maggi'
+[15:40:55] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message. Similarly, direct use of AFC in Models.generate_content_stream is not recommended. Instead, we recommend to use AFC in Chat.send_message_stream.
+[15:40:55] [INFO] [agent_router] Research grounding via gemini-3.5-flash-lite unavailable (ClientError: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check y)
+[15:41:00] [INFO] [platform_executor] Launched Microsoft Word (known_path: C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE)
+[15:41:38] [INFO] [wake_listener] Exit wake phrase detected: 'goodbye Nova'
+[15:41:45] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[15:41:45] [INFO] [music_engine] Music engine shut down cleanly.
+[15:41:45] [INFO] [wake_listener] Wake listener stopped cleanly.
+[15:41:45] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-29 15:47:17] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[15:47:19] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[15:47:19] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[15:47:20] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good afternoon, Boss. How is your day going?
+[15:47:35] [INFO] [wake_listener] One-shot wake command captured: 'write a report on Maggi'
+[15:47:35] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message. Similarly, direct use of AFC in Models.generate_content_stream is not recommended. Instead, we recommend to use AFC in Chat.send_message_stream.
+[15:47:35] [INFO] [agent_router] Research grounding via gemini-3.5-flash-lite unavailable (ClientError: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check y)
+[15:47:39] [WARNING] [agent_router] Platform task (research_facts) via gemini-3.5-flash-lite failed: ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+[15:47:42] [INFO] [platform_executor] Launched Microsoft Word (known_path: C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE)
+[15:50:41] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[15:50:41] [INFO] [music_engine] Music engine shut down cleanly.
+[15:50:43] [INFO] [wake_listener] Wake listener stopped cleanly.
+[15:50:43] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-29 16:45:28] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[16:45:30] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[16:45:31] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[16:45:35] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good afternoon, Boss. How is your day going?
+[16:45:44] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[16:45:44] [INFO] [music_engine] Music engine shut down cleanly.
+[16:45:46] [INFO] [wake_listener] Wake listener stopped cleanly.
+[16:45:47] [INFO] [audio_engine] Audio engine shut down cleanly.
