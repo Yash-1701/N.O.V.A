@@ -642,23 +642,36 @@ class NovaRuntime:
         md_raw = str(result.get("full_markdown") or result.get("reply") or "").strip()
         md_clean = re.sub(r"`?\[RESEARCH\s*->\s*LOCAL\s*COMPOSE\]`?\s*(?:\(cached\))?", "", md_raw, flags=re.IGNORECASE)
         md_clean = re.sub(r"\n*\*Freshness note:[\s\S]*?\*\s*$", "", md_clean, flags=re.IGNORECASE)
-        md_clean = re.sub(r"\n*###\s+Sources\s*\n[\s\S]*$", "", md_clean, flags=re.IGNORECASE)
-        md_clean = md_clean.strip()
-        plain_lines = []
-        for ln in md_clean.splitlines():
-            s = ln.rstrip()
-            if s.startswith("### "):
-                plain_lines.append(s[4:].strip().upper())
-            elif s.startswith("## "):
-                plain_lines.append(s[3:].strip().upper())
-            elif s.startswith("# "):
-                plain_lines.append(s[2:].strip().upper())
+        md_clean = re.sub(r"\n*###\s+Sources\s*\n[\s\S]*$", "", md_clean, flags=re.IGNORECASE).strip()
+
+        fence_re = re.compile(r"(```[a-zA-Z0-9_+#.-]*[ \t]*\r?\n[\s\S]*?```)")
+        segments = fence_re.split(md_clean)
+        out_parts: List[str] = []
+        bullets: List[str] = []
+        for idx, seg in enumerate(segments):
+            if idx % 2 == 1:
+                out_parts.append(seg.rstrip("\r\n"))
             else:
-                plain_lines.append(re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
-        full_text = re.sub(r"\n{3,}", "\n\n", "\n".join(plain_lines)).strip()
-        bullets = [ln.lstrip("-*• ").strip() for ln in md_clean.splitlines() if re.match(r"^\s*[-*•]\s+", ln)]
+                plain_lines: List[str] = []
+                for ln in seg.splitlines():
+                    s = ln.rstrip()
+                    if s.startswith("### "):
+                        plain_lines.append(s[4:].strip().upper())
+                    elif s.startswith("## "):
+                        plain_lines.append(s[3:].strip().upper())
+                    elif s.startswith("# "):
+                        plain_lines.append(s[2:].strip().upper())
+                    else:
+                        plain_lines.append(re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
+                    if re.match(r"^\s*[-*•]\s+", s):
+                        bullets.append(s.lstrip("-*• ").strip())
+                cleaned_seg = "\n".join(plain_lines).strip()
+                if cleaned_seg:
+                    out_parts.append(cleaned_seg)
+
+        full_text = re.sub(r"\n{3,}", "\n\n", "\n\n".join(out_parts)).strip()
         spoken = str(result.get("spoken_summary") or "").strip()
-        direct = full_text.splitlines()[0] if full_text else (spoken or "Done.")
+        direct = spoken or (full_text.splitlines()[0] if full_text else "Done.")
         entry = {
             "question": question,
             "direct_answer": direct,

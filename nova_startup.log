@@ -448,3 +448,63 @@ pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
 [20:04:33] [INFO] [music_engine] Music engine shut down cleanly.
 [20:04:35] [INFO] [wake_listener] Wake listener stopped cleanly.
 [20:04:36] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-28 20:23:34] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[20:23:36] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[20:23:36] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[20:23:39] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good evening, Boss. How is your day going?
+[20:23:41] [INFO] [nova_server] Mini mode=ON (method=winforms_invoke, hwnd=198274, rect=(1748, 848, 152, 152))
+[20:23:41] [INFO] [meet_listener] Audio source: Microphone Array (Intel® Smart  (mic fallback)
+[20:23:41] [WARNING] [meet_listener] Windows output audio is MUTED — loopback will receive silence until unmuted.
+[20:23:41] [INFO] [meet_listener] Audio source: Speaker (Realtek(R) Audio) [Loopback]
+[20:23:41] [INFO] [meet_overlay] show_meet_overlay (hwnd=329750, rect=(1462,18,440x200), mon=0, visible=True, ct=False)
+[20:23:42] [INFO] [nova_server] Meet co-pilot mode ENABLED (wake_bypass=True, prev_session=False, TTS suppressed).
+[20:23:44] [INFO] [meet_overlay] Immediate Shutdown triggered from Meet overlay.
+[20:23:44] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[20:23:44] [INFO] [music_engine] Music engine shut down cleanly.
+[20:23:47] [INFO] [wake_listener] Wake listener stopped cleanly.
+[20:23:47] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-29 15:31:06] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[15:31:08] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[15:31:08] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[15:31:12] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good afternoon, Boss. How is your day going?
+[15:31:47] [INFO] [wake_listener] One-shot wake command captured: 'nova open GTA V'
+[15:31:47] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+[15:32:08] [WARNING] [agent_router] Model gemini-3.5-flash-lite failed; trying next fallback: ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
+[15:33:08] [INFO] [wake_listener] Exit wake phrase detected: 'goodbye Nova'
+[15:33:15] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[15:33:15] [INFO] [music_engine] Music engine shut down cleanly.
+[15:33:15] [INFO] [wake_listener] Wake listener stopped cleanly.
+[15:33:15] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2026-12-29 15:33:21] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[15:33:23] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[15:33:23] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[15:33:24] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good afternoon, Boss. How is your day going?
+[15:33:41] [INFO] [wake_listener] One-shot wake command captured: 'write an essay on my best friend in Word document'
+[15:33:41] [INFO] [wake_listener] Active session unlocked for 10 min (trigger=voice_wake). No wake word needed.
+Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message. Similarly, direct use of AFC in Models.generate_content_stream is not recommended. Instead, we recommend to use AFC in Chat.send_message_stream.
+[15:33:42] [INFO] [agent_router] Research grounding via gemini-3.5-flash-lite unavailable (ClientError: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check y)
+[15:33:49] [INFO] [platform_executor] Launched Microsoft Word (known_path: C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE)
+[15:34:25] [INFO] [platform_executor] Launched Microsoft Word (known_path: C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE)
+[15:34:57] [INFO] [wake_listener] Exit wake phrase detected: 'goodbye Nova'
+[15:35:03] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[15:35:03] [INFO] [music_engine] Music engine shut down cleanly.
+[15:35:03] [INFO] [wake_listener] Wake listener stopped cleanly.
+[15:35:03] [INFO] [audio_engine] Audio engine shut down cleanly.
