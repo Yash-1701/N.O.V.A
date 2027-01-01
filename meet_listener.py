@@ -3,6 +3,7 @@ from __future__ import annotations
 import array
 import difflib
 import math
+import os
 import queue
 import re
 import threading
@@ -125,6 +126,10 @@ class MeetListener:
         self._mic_thread: Optional[threading.Thread] = None
         self._worker: Optional[threading.Thread] = None
         self._last_loopback_voice_ts: float = 0.0
+        self._last_mic_voice_ts: float = 0.0
+        env_pom = str(os.getenv("MEET_PAUSE_ON_MIC", "true")).strip().lower()
+        self._pause_on_mic: bool = env_pom in ("1", "true", "yes", "on")
+        self._recent_audio: Deque[Tuple[float, bytes, int, int, str]] = deque(maxlen=150)
         self._segment_queue: "queue.Queue[Optional[Tuple[bytes, int, int, str]]]" = queue.Queue(maxsize=16)
         self._recent_questions: Deque[Tuple[float, str]] = deque(maxlen=25)
         self._device_name: str = ""
@@ -136,6 +141,25 @@ class MeetListener:
         with self._lock:
             return self._active
 
+    def set_pause_on_mic(self, enabled: bool) -> bool:
+        with self._lock:
+            self._pause_on_mic = bool(enabled)
+        return self._pause_on_mic
+
+    def get_recent_audio_transcript(self, window_sec: float = 15.0) -> str:
+        cutoff = time.time() - max(2.0, float(window_sec))
+        with self._lock:
+            chunks = [c for c in self._recent_audio if c[0] >= cutoff]
+        if not chunks:
+            return ""
+        lb = [c for c in chunks if c[4] == "loopback"]
+        chosen = lb if lb else [c for c in chunks if c[4] == "mic"]
+        if not chosen:
+            return ""
+        _, _, ch, rate, _ = chosen[0]
+        raw = b"".join(c[1] for c in chosen)
+        return self._transcribe_pcm(raw, ch, rate)
+
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -143,6 +167,7 @@ class MeetListener:
                 "silent": self._active,
                 "device": self._device_name,
                 "last_error": self._last_error,
+                "pause_on_mic": self._pause_on_mic,
                 "answers_count": len(self._answers),
             }
 
@@ -281,11 +306,15 @@ class MeetListener:
                     time.sleep(0.25)
                     continue
                 now = time.time()
+                rms = _pcm_rms_norm(data)
+                if rms >= max(0.012, self._rms_threshold):
+                    self._last_mic_voice_ts = now
+                    with self._lock:
+                        self._recent_audio.append((now, data, channels, rate, "mic"))
                 if now - self._last_loopback_voice_ts < 2.0:
                     buf = []
                     speaking = False
                     continue
-                rms = _pcm_rms_norm(data)
                 if rms >= max(0.012, self._rms_threshold):
                     if not speaking:
                         speaking = True
@@ -381,6 +410,10 @@ class MeetListener:
 
                 now = time.time()
                 rms = _pcm_rms_norm(data)
+                if self._pause_on_mic and (now - self._last_mic_voice_ts < 1.6):
+                    buf = []
+                    speaking = False
+                    continue
                 if rms >= self._rms_threshold:
                     if not speaking:
                         speaking = True
@@ -388,6 +421,8 @@ class MeetListener:
                         buf = []
                     last_voice = now
                     self._last_loopback_voice_ts = now
+                    with self._lock:
+                        self._recent_audio.append((now, data, channels, rate, "loopback"))
                     buf.append(data)
                 elif speaking:
                     buf.append(data)

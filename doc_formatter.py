@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import re
 import shutil
@@ -96,9 +97,70 @@ def _strip_branding(text: str) -> str:
     s = re.sub(r"\bN\.?O\.?V\.?A\.?\b", "", s)
     return re.sub(r"\s{2,}", " ", s).strip()
 
+SOURCE_LOG_DIR = BASE_DIR / "research_cache" / "source_logs"
+
+def detect_cover_preset(text: str) -> str:
+    low = (text or "").lower()
+    if re.search(r"\b(?:college\s+lab|lab\s+report|practical|experiment|lab\s+manual|assignment|homework|submission)\b", low):
+        return "college_lab"
+    if re.search(r"\b(?:business\s+brief|executive\s+brief|executive\s+summary|proposal|memo|brief)\b", low):
+        return "business_brief"
+    if re.search(r"\b(?:letter|application|cover\s+letter)\b", low):
+        return "formal_letter"
+    return "research_report"
+
+def _save_source_log(doc_stem: str, sources: List[Dict[str, Any]], query: str) -> str:
+    if not sources:
+        return ""
+    try:
+        SOURCE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", doc_stem).strip("_")[:56] or "document"
+        out_p = SOURCE_LOG_DIR / f"{safe}_sources.json"
+        payload = {
+            "query": query,
+            "saved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "sources": sources,
+        }
+        out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return str(out_p)
+    except Exception:
+        return ""
+
+def _post_polish_docx(doc: Any, author_name: str) -> Dict[str, Any]:
+    fixes = 0
+    banned_re = re.compile(
+        r"(?:`?\[RESEARCH\s*->\s*LOCAL\s*COMPOSE\]`?(?:\s*\(cached\))?|\bN\.?O\.?V\.?A\.?\b|\bas\s+an\s+ai(?:\s+language\s+model)?\b|Key\s+Takeaway:\s*)",
+        re.IGNORECASE,
+    )
+    for p in doc.paragraphs:
+        orig = p.text
+        cleaned = banned_re.sub("", orig)
+        cleaned = re.sub(r"  +", " ", cleaned)
+        if cleaned != orig:
+            for r in p.runs:
+                r_new = banned_re.sub("", r.text)
+                r_new = re.sub(r"  +", " ", r_new)
+                if r_new != r.text:
+                    r.text = r_new
+                    fixes += 1
+    bad_tables = 0
+    for tbl in doc.tables:
+        if tbl.rows:
+            expected = len(tbl.rows[0].cells)
+            if any(len(row.cells) != expected for row in tbl.rows):
+                bad_tables += 1
+    try:
+        doc.core_properties.author = author_name
+        doc.core_properties.last_modified_by = author_name
+        doc.core_properties.comments = ""
+    except Exception:
+        pass
+    return {"polish_fixes": fixes, "table_mismatches": bad_tables, "author_verified": str(doc.core_properties.author or "")}
+
 def _clean_sentence(raw: str) -> str:
     s = _strip_branding(raw)
     s = re.sub(r"^\[(?:Wikipedia|News)[^\]]*\]\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*\[\d+(?:\s*,\s*\d+)*\]", "", s)
     s = re.sub(r"^[▎>*•\-\s]+", "", s)
     s = re.sub(r"^(?:Key\s+Takeaway|Executive\s+Summary)\s*:\s*", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
@@ -401,6 +463,8 @@ def build_report_docx(
     *,
     author: Optional[str] = None,
     target_pages: int = 0,
+    cover_preset: Optional[str] = None,
+    omit_references: Optional[bool] = None,
     filename: str = "",
     output_dir: Optional[Path] = None,
     launch: bool = True,
@@ -408,8 +472,11 @@ def build_report_docx(
     if _docx is None:
         return {"ok": False, "error": "python-docx missing", "message": "python-docx is required."}
 
-    author_name = resolve_author(str(bundle.get("query") or ""), author_override=author)
-    title = _strip_branding(str(bundle.get("title") or bundle.get("query") or "Report")).strip()
+    query_str = str(bundle.get("query") or "")
+    author_name = resolve_author(query_str, author_override=author)
+    preset = cover_preset or detect_cover_preset(query_str)
+    hide_refs = bool(omit_references) if omit_references is not None else bool(re.search(r"\b(?:no\s+references?|omit\s+references?|citation[- ]?free|without\s+citations?)\b", query_str.lower()))
+    title = _strip_branding(str(bundle.get("title") or query_str or "Report")).strip()
     target, bak = _prepare_output_path(filename or f"{title}_Report", "Report", ".docx", output_dir=output_dir)
 
     doc = _docx.Document()
@@ -421,18 +488,26 @@ def build_report_docx(
     normal.font.size = Pt(11)
     normal.font.color.rgb = RGBColor.from_string(_CHARCOAL)
 
-    for _ in range(4):
+    for _ in range(3 if preset == "business_brief" else 4):
         doc.add_paragraph()
 
     top_rule = doc.add_paragraph()
-    _add_p_top_border(top_rule, _NAVY, "30")
+    _add_p_top_border(top_rule, _TEAL if preset == "business_brief" else _NAVY, "30")
+
+    if preset == "college_lab":
+        lab_lbl = doc.add_paragraph()
+        lr = lab_lbl.add_run("Course Practical / Lab Submission")
+        lr.font.name = "Georgia"
+        lr.font.size = Pt(11)
+        lr.italic = True
+        lr.font.color.rgb = RGBColor.from_string(_TEAL)
 
     tp = doc.add_paragraph()
-    tp.paragraph_format.space_before = Pt(18)
+    tp.paragraph_format.space_before = Pt(14)
     tp.paragraph_format.space_after = Pt(12)
     t_run = tp.add_run(title)
     t_run.font.name = "Georgia"
-    t_run.font.size = Pt(28)
+    t_run.font.size = Pt(28 if preset != "business_brief" else 24)
     t_run.bold = True
     t_run.font.color.rgb = RGBColor.from_string(_NAVY)
 
@@ -442,30 +517,43 @@ def build_report_docx(
         sp.paragraph_format.space_after = Pt(18)
         sr = sp.add_run(sub_txt)
         sr.font.name = "Georgia"
-        sr.font.size = Pt(12.5)
+        sr.font.size = Pt(12)
         sr.italic = True
         sr.font.color.rgb = RGBColor.from_string(_SLATE)
 
     bot_rule = doc.add_paragraph()
     _add_p_bottom_border(bot_rule, _TEAL, "14")
 
-    for _ in range(8):
+    for _ in range(6 if preset == "college_lab" else 8):
         doc.add_paragraph()
 
     today_str = datetime.date.today().strftime("%B %d, %Y")
-    if author_name:
-        ap = doc.add_paragraph()
-        ap.paragraph_format.space_after = Pt(4)
-        ar = ap.add_run(author_name)
-        ar.font.name = "Georgia"
-        ar.font.size = Pt(12)
-        ar.bold = True
-        ar.font.color.rgb = RGBColor.from_string(_NAVY)
-    dp = doc.add_paragraph()
-    dr = dp.add_run(today_str)
-    dr.font.name = "Georgia"
-    dr.font.size = Pt(11)
-    dr.font.color.rgb = RGBColor.from_string(_SLATE)
+    if preset == "college_lab":
+        _add_styled_table(
+            doc,
+            ["Submission Field", "Details"],
+            [
+                ["Submitted By", author_name or "[Student Name]"],
+                ["Roll / ID", "[Roll Number]"],
+                ["Subject / Course", title[:45]],
+                ["Date", today_str],
+            ],
+            font_name="Georgia",
+        )
+    else:
+        if author_name:
+            ap = doc.add_paragraph()
+            ap.paragraph_format.space_after = Pt(4)
+            ar = ap.add_run(author_name)
+            ar.font.name = "Georgia"
+            ar.font.size = Pt(12)
+            ar.bold = True
+            ar.font.color.rgb = RGBColor.from_string(_NAVY)
+        dp = doc.add_paragraph()
+        dr = dp.add_run(today_str)
+        dr.font.name = "Georgia"
+        dr.font.size = Pt(11)
+        dr.font.color.rgb = RGBColor.from_string(_SLATE)
 
     doc.add_page_break()
 
@@ -497,8 +585,8 @@ def build_report_docx(
         if metrics_raw or dates_raw:
             toc_entries.append("Data & Milestones")
         toc_entries.append("Conclusion")
-        if sources_raw:
-            toc_entries.append("References")
+        if sources_raw and not hide_refs:
+            toc_entries.append("Appendix: References")
 
         toc_h = doc.add_heading("Contents", level=1)
         for r in toc_h.runs:
@@ -619,8 +707,9 @@ def build_report_docx(
         for pr in _facts_to_varied_paragraphs(conc_facts):
             _add_body_para(pr)
 
-        if sources_raw:
-            _chapter_heading("References")
+        src_log_path = _save_source_log(target.stem, sources_raw, query_str)
+        if sources_raw and not hide_refs:
+            _chapter_heading("Appendix: References", page_break_before=True)
             for idx, s in enumerate(sources_raw[:15], start=1):
                 rp = doc.add_paragraph()
                 rp.paragraph_format.left_indent = Inches(0.25)
@@ -635,6 +724,7 @@ def build_report_docx(
                 rt.font.name = "Georgia"
                 rt.font.size = Pt(9.5)
 
+        polish_info = _post_polish_docx(doc, author_name)
         doc.save(str(target))
     finally:
         shutil.rmtree(str(tmp_dir), ignore_errors=True)
@@ -655,6 +745,9 @@ def build_report_docx(
         "platform_key": "word",
         "platform_label": "Microsoft Word",
         "doc_type": "report",
+        "cover_preset": preset,
+        "source_log": src_log_path,
+        "polish": polish_info,
         "author": author_name,
         "file_path": str(target),
         "folder_path": str(target.parent),
@@ -752,6 +845,8 @@ def build_essay_docx(
         run.font.color.rgb = RGBColor.from_string(_CHARCOAL)
         total_words += len(pr_text.split())
 
+    src_log_path = _save_source_log(target.stem, list(bundle.get("sources") or []), str(bundle.get("query") or ""))
+    polish_info = _post_polish_docx(doc, author_name)
     doc.save(str(target))
     est_pages = _estimate_docx_pages(total_words, words_per_page=310)
     local_res = run_all_local("doc", target)
@@ -762,6 +857,8 @@ def build_essay_docx(
         "platform_key": "word",
         "platform_label": "Microsoft Word",
         "doc_type": "essay",
+        "source_log": src_log_path,
+        "polish": polish_info,
         "author": author_name,
         "file_path": str(target),
         "folder_path": str(target.parent),
@@ -1106,13 +1203,48 @@ def build_accounting_xlsx(
         notes["A5"] = "Total Liabilities & Equity (linked):"
         notes["B5"] = f"='Balance Sheet'!G{tot_row}"
         notes["B5"].number_format = curr_fmt
-        notes["A6"] = "Balance Variance:"
-        notes["B6"] = "=B4-B5"
+        notes["A6"] = "Absolute Balance Variance:"
+        notes["B6"] = "=ABS(B4-B5)"
         notes["B6"].number_format = curr_fmt
         notes["A8"] = "Note:"
         notes["B8"] = "Update numeric values in columns C and G on the 'Balance Sheet' tab with actual records before final filing."
         notes.column_dimensions["A"].width = 34
         notes.column_dimensions["B"].width = 62
+
+        dash = wb.create_sheet("Summary", 0)
+        dash.merge_cells("A1:D1")
+        dash["A1"] = f"{clean_title} — Executive Summary"
+        dash["A1"].fill = navy_fill
+        dash["A1"].font = Font(color="FFFFFF", bold=True, size=14)
+        dash["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        dash.row_dimensions[1].height = 28
+        dash["A3"] = "Key Metric"
+        dash["B3"] = "Value"
+        dash["C3"] = "Check / Formula"
+        for col in (1, 2, 3):
+            c = dash.cell(row=3, column=col)
+            c.fill = teal_fill
+            c.font = Font(color="FFFFFF", bold=True)
+            c.border = cell_border
+        kpis = [
+            ("Total Assets", f"='Balance Sheet'!C{tot_row}", "Linked from Balance Sheet"),
+            ("Total Liabilities", f"='Balance Sheet'!B{summary_row_start + 2}", "SUM of liabilities"),
+            ("Total Equity", f"='Balance Sheet'!B{summary_row_start + 3}", "SUM of equity"),
+            ("Total Liabilities & Equity", f"='Balance Sheet'!G{tot_row}", "Liabilities + Equity"),
+            ("Balance Check (ABS)", f"=ABS('Balance Sheet'!C{tot_row}-'Balance Sheet'!G{tot_row})", '=IF(ROUND(B8,2)=0,"BALANCED","OUT OF BALANCE")'),
+        ]
+        for r_off, (lbl, fml, chk_txt) in enumerate(kpis, start=4):
+            dash.cell(row=r_off, column=1, value=lbl).border = cell_border
+            vc = dash.cell(row=r_off, column=2, value=fml)
+            vc.number_format = curr_fmt
+            vc.border = cell_border
+            vc.font = Font(bold=True)
+            cc = dash.cell(row=r_off, column=3, value=chk_txt)
+            cc.border = cell_border
+            formula_count += 1
+        dash.column_dimensions["A"].width = 28
+        dash.column_dimensions["B"].width = 22
+        dash.column_dimensions["C"].width = 26
         item_count = len(a_list) + len(right_entries)
     else:
         cols = headers or ["Date", "Voucher Type", "Ledger Name", f"Debit ({currency_symbol})", f"Credit ({currency_symbol})", "Narration"]
@@ -1184,7 +1316,53 @@ def build_accounting_xlsx(
         notes["B3"] = "Replace sample entries with verified company vouchers before importing into Tally."
         notes.column_dimensions["A"].width = 28
         notes.column_dimensions["B"].width = 64
+
+        dash = wb.create_sheet("Summary", 0)
+        dash.merge_cells("A1:D1")
+        dash["A1"] = f"{clean_title} — Executive Summary"
+        dash["A1"].fill = navy_fill
+        dash["A1"].font = Font(color="FFFFFF", bold=True, size=14)
+        dash["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        dash.row_dimensions[1].height = 28
+        dash["A3"] = "Key Metric"
+        dash["B3"] = "Value"
+        dash["C3"] = "Check / Formula"
+        for col in (1, 2, 3):
+            c = dash.cell(row=3, column=col)
+            c.fill = teal_fill
+            c.font = Font(color="FFFFFF", bold=True)
+            c.border = cell_border
+        r_cursor = 4
+        for sc in sum_cols[:2]:
+            ltr = get_column_letter(sc)
+            dash.cell(row=r_cursor, column=1, value=f"Total {cols[sc - 1]}").border = cell_border
+            vc = dash.cell(row=r_cursor, column=2, value=f"='{ws.title}'!{ltr}{tot_r}")
+            vc.number_format = curr_fmt
+            vc.border = cell_border
+            vc.font = Font(bold=True)
+            dash.cell(row=r_cursor, column=3, value=f"Linked from {ws.title}").border = cell_border
+            formula_count += 1
+            r_cursor += 1
+        if len(sum_cols) >= 2:
+            l1, l2 = get_column_letter(sum_cols[0]), get_column_letter(sum_cols[1])
+            dash.cell(row=r_cursor, column=1, value="Balance Check (ABS)").border = cell_border
+            vc = dash.cell(row=r_cursor, column=2, value=f"=ABS('{ws.title}'!{l1}{tot_r}-'{ws.title}'!{l2}{tot_r})")
+            vc.number_format = curr_fmt
+            vc.border = cell_border
+            vc.font = Font(bold=True)
+            cc = dash.cell(row=r_cursor, column=3, value=f'=IF(ROUND(B{r_cursor},2)=0,"BALANCED","OUT OF BALANCE")')
+            cc.border = cell_border
+            formula_count += 2
+        dash.column_dimensions["A"].width = 28
+        dash.column_dimensions["B"].width = 22
+        dash.column_dimensions["C"].width = 28
         item_count = len(r_data)
+
+    for _ws in wb.worksheets:
+        _ws.page_setup.orientation = _ws.ORIENTATION_LANDSCAPE
+        _ws.sheet_properties.pageSetUpPr.fitToPage = True
+        _ws.page_setup.fitToWidth = 1
+        _ws.page_setup.fitToHeight = 0
 
     wb.save(str(target))
     launch_res = launch_platform("excel", target) if launch else {"launched": False}

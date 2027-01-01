@@ -192,6 +192,7 @@ class NovaRuntime:
         self.meet_overlay = MeetOverlay(
             on_exit=lambda: self.set_meet_mode(False),
             on_shutdown=self.immediate_shutdown,
+            on_answer_now=self.trigger_meet_answer_now,
         )
         self._meet_mode = False
         self._pre_meet_mini_mode = False
@@ -489,6 +490,35 @@ class NovaRuntime:
             self.meet_overlay.update_question(str(ev.get("question") or ""))
         elif ev_type == "meet_answer" and self._meet_mode:
             self.meet_overlay.update_answer(ev)
+
+    def trigger_meet_answer_now(self) -> Dict[str, Any]:
+        if not self._meet_mode:
+            return {"ok": False, "error": "meet_not_active"}
+        from local_checks import run_all_local
+        from screen_doc_helper import capture_screen_png
+
+        ocr_txt = ""
+        try:
+            cap = capture_screen_png()
+            png_bytes = cap.get("png_bytes") if isinstance(cap, dict) else None
+            if png_bytes:
+                loc = run_all_local("screen_ocr", png_bytes)
+                ocr_txt = (loc.report.extracted_text or "").strip()
+        except Exception as exc:
+            event_bus.log("INFO", "nova_server", f"Answer-Now OCR note: {exc}")
+
+        recent_txt = ""
+        try:
+            recent_txt = self.meet.get_recent_audio_transcript(window_sec=15.0)
+        except Exception as exc:
+            event_bus.log("INFO", "nova_server", f"Answer-Now audio note: {exc}")
+
+        prompt_q = recent_txt.strip() or ("Explain what is currently shown on this screen" if ocr_txt else "Summarize the current question")
+        event_bus.emit("meet_question", {"question": prompt_q, "reason": "ctrl_alt_a"})
+        res = self.agent.handle_meet_question(prompt_q, reason="ctrl_alt_a", ocr_override=ocr_txt)
+        if res.get("ok") and res.get("answer"):
+            self.meet.record_answer(res["answer"])
+        return res
 
     def _on_meet_question(self, question: str, reason: str) -> None:
         if not self._meet_mode:
@@ -1356,6 +1386,15 @@ async def api_meet_toggle(req: MeetToggleRequest):
 @app.post("/api/meet/clickthrough")
 async def api_meet_clickthrough(req: MeetToggleRequest):
     return get_runtime().set_meet_clickthrough(req.enabled)
+
+@app.post("/api/meet/answer-now")
+async def api_meet_answer_now():
+    return await asyncio.to_thread(get_runtime().trigger_meet_answer_now)
+
+@app.post("/api/meet/pause-on-mic")
+async def api_meet_pause_on_mic(req: MeetToggleRequest):
+    enabled = get_runtime().meet.set_pause_on_mic(req.enabled)
+    return {"ok": True, "pause_on_mic": enabled}
 
 @app.post("/api/meet/clear")
 async def api_meet_clear():

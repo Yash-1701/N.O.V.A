@@ -32,6 +32,7 @@ _SPI_GETWORKAREA = 0x0030
 _VK_CONTROL = 0x11
 _VK_MENU = 0x12
 _VK_C = 0x43
+_VK_A = 0x41
 
 def _get_primary_work_area() -> Tuple[int, int, int, int]:
     if sys.platform == "win32":
@@ -134,12 +135,14 @@ class MeetOverlay:
         *,
         on_exit: Optional[Callable[[], None]] = None,
         on_shutdown: Optional[Callable[[], None]] = None,
+        on_answer_now: Optional[Callable[[], None]] = None,
         width: int = 440,
         height: int = 240,
         corner: str = "top-right",
     ) -> None:
         self._on_exit = on_exit
         self._on_shutdown = on_shutdown
+        self._on_answer_now = on_answer_now
         self._base_width = width
         self._width = width
         self._height = height
@@ -153,6 +156,11 @@ class MeetOverlay:
         self._hwnd: int = 0
         self._visible: bool = False
         self._clickthrough: bool = False
+        self._display_mode: str = "full"
+        self._frozen: bool = False
+        self._history: List[Dict[str, Any]] = []
+        self._active_idx: int = -1
+        self._last_ans_hotkey_ts: float = 0.0
         self._rect: Tuple[int, int, int, int] = _compute_overlay_rect(width, height, corner)
         self._last_question: str = "Listening silently for meeting questions..."
         self._last_direct: str = ""
@@ -167,8 +175,12 @@ class MeetOverlay:
         self._canvas: Any = None
         self._content_frame: Any = None
         self._canvas_win: Any = None
+        self._tabs_frame: Any = None
         self._c_var: Any = None
         self._ct_btn: Any = None
+        self._mode_btn: Any = None
+        self._freeze_btn: Any = None
+        self._copy_all_btn: Any = None
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -185,6 +197,10 @@ class MeetOverlay:
                 "topmost": True,
                 "layered": True,
                 "clickthrough": self._clickthrough,
+                "display_mode": self._display_mode,
+                "frozen": self._frozen,
+                "history_count": len(self._history),
+                "active_tab": self._active_idx,
                 "question": self._last_question,
                 "direct_answer": self._last_direct,
             }
@@ -273,6 +289,25 @@ class MeetOverlay:
             self.destroy()
 
     def _compose_body_string(self) -> str:
+        if self._display_mode == "cues":
+            cues: List[str] = []
+            for b in self._last_bullets:
+                clean_b = str(b or "").strip()
+                if clean_b and clean_b not in cues:
+                    cues.append(clean_b)
+                if len(cues) >= 3:
+                    break
+            if not cues and self._last_direct:
+                cues.append(self._last_direct.strip()[:160])
+            if not cues and self._last_full_text:
+                for ln in self._last_full_text.splitlines():
+                    s = ln.strip()
+                    if s and not s.startswith(("```", "|")):
+                        cues.append(s[:160])
+                    if len(cues) >= 3:
+                        break
+            return "\n".join(f"• {c}" for c in cues[:3]) if cues else "Waiting for a question..."
+
         full_txt = (self._last_full_text or "").strip()
         if full_txt:
             return full_txt
@@ -493,6 +528,67 @@ class MeetOverlay:
             self._canvas.configure(scrollregion=self._canvas.bbox("all"))
             self._canvas.yview_moveto(0.0)
 
+    def _toggle_mode_ui(self) -> None:
+        self.set_display_mode("cues" if self._display_mode == "full" else "full")
+
+    def _toggle_freeze_ui(self) -> None:
+        self.set_frozen(not self._frozen)
+
+    def _copy_active_ui(self) -> None:
+        if self._root is None:
+            return
+        txt = self._compose_body_string()
+        try:
+            self._root.clipboard_clear()
+            self._root.clipboard_append(txt)
+            self._root.update_idletasks()
+            if self._copy_all_btn is not None:
+                self._copy_all_btn.configure(text="Copied!")
+                self._root.after(1200, lambda: self._copy_all_btn.configure(text="Copy") if self._copy_all_btn and self._copy_all_btn.winfo_exists() else None)
+        except Exception:
+            pass
+
+    def _select_tab_ui(self, idx: int) -> None:
+        with self._lock:
+            if 0 <= idx < len(self._history):
+                self._active_idx = idx
+                entry = self._history[idx]
+                self._last_question = str(entry.get("question") or "")
+                self._last_direct = str(entry.get("direct_answer") or "")
+                self._last_full_text = str(entry.get("full_text") or "").strip()
+                self._last_bullets = [str(b) for b in (entry.get("bullets") or [])]
+                self._last_ctx = str(entry.get("visual_context") or "")
+        self._cmd_queue.put(("update", "tab"))
+
+    def _render_tabs(self) -> None:
+        if self._tabs_frame is None:
+            return
+        for ch in self._tabs_frame.winfo_children():
+            ch.destroy()
+        with self._lock:
+            hist = list(self._history)
+            cur = self._active_idx
+        if not hist:
+            return
+        for idx, entry in enumerate(hist):
+            q_short = str(entry.get("question") or f"Q{idx + 1}").strip()[:12]
+            lbl_txt = f"{idx + 1}:{q_short}"
+            is_cur = idx == cur
+            btn = tk.Button(
+                self._tabs_frame,
+                text=lbl_txt,
+                command=lambda i=idx: self._select_tab_ui(i),
+                bg="#4c1d95" if is_cur else "#1e293b",
+                fg="#f5f3ff" if is_cur else "#94a3b8",
+                relief="flat",
+                bd=0,
+                padx=5,
+                pady=1,
+                font=("Consolas", 7, "bold" if is_cur else "normal"),
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 3))
+
     def _sync_labels(self) -> None:
         if self._root is None:
             return
@@ -506,12 +602,26 @@ class MeetOverlay:
             self._last_blocks = blocks
         tw, _ = self._fit_geometry_for_blocks(blocks)
         self._render_blocks(blocks, tw)
+        self._render_tabs()
         self._c_var.set(f"Screen: {self._last_ctx[:110]}" if self._last_ctx else "")
         if self._ct_btn is not None:
             self._ct_btn.configure(
                 bg="#0284c7" if self._clickthrough else "#1e1b4b",
                 fg="#f8fafc" if self._clickthrough else "#c4b5fd",
                 text="CT:ON" if self._clickthrough else "CT",
+            )
+        if self._mode_btn is not None:
+            is_cues = self._display_mode == "cues"
+            self._mode_btn.configure(
+                bg="#0e7490" if is_cues else "#1e293b",
+                fg="#f8fafc" if is_cues else "#bae6fd",
+                text="Cues" if is_cues else "Full",
+            )
+        if self._freeze_btn is not None:
+            self._freeze_btn.configure(
+                bg="#b45309" if self._frozen else "#1e293b",
+                fg="#fef3c7" if self._frozen else "#cbd5e1",
+                text="Frz:ON" if self._frozen else "Freeze",
             )
 
     def _run_tk(self) -> None:
@@ -542,7 +652,7 @@ class MeetOverlay:
 
             title_lbl = tk.Label(
                 head,
-                text="● MEET • SILENT  (Ctrl+Alt+C: CT)",
+                text="● MEET • SILENT",
                 bg="#0b1021",
                 fg="#d8b4fe",
                 font=("Consolas", 8, "bold"),
@@ -561,12 +671,12 @@ class MeetOverlay:
                 activeforeground="#ffffff",
                 relief="flat",
                 bd=0,
-                padx=6,
+                padx=5,
                 pady=1,
-                font=("Consolas", 8, "bold"),
+                font=("Consolas", 7, "bold"),
                 cursor="hand2",
             )
-            off_btn.pack(side="right", padx=(4, 0))
+            off_btn.pack(side="right", padx=(3, 0))
 
             exit_btn = tk.Button(
                 head,
@@ -577,12 +687,12 @@ class MeetOverlay:
                 activebackground="#7f1d1d",
                 relief="flat",
                 bd=0,
-                padx=6,
+                padx=5,
                 pady=1,
-                font=("Segoe UI", 9, "bold"),
+                font=("Segoe UI", 8, "bold"),
                 cursor="hand2",
             )
-            exit_btn.pack(side="right", padx=(4, 0))
+            exit_btn.pack(side="right", padx=(3, 0))
 
             ct_btn = tk.Button(
                 head,
@@ -593,13 +703,68 @@ class MeetOverlay:
                 activebackground="#0284c7",
                 relief="flat",
                 bd=0,
-                padx=6,
+                padx=5,
                 pady=1,
-                font=("Consolas", 8, "bold"),
+                font=("Consolas", 7, "bold"),
                 cursor="hand2",
             )
-            ct_btn.pack(side="right")
+            ct_btn.pack(side="right", padx=(3, 0))
             self._ct_btn = ct_btn
+
+            freeze_btn = tk.Button(
+                head,
+                text="Freeze",
+                command=self._toggle_freeze_ui,
+                bg="#1e293b",
+                fg="#cbd5e1",
+                activebackground="#b45309",
+                relief="flat",
+                bd=0,
+                padx=5,
+                pady=1,
+                font=("Consolas", 7, "bold"),
+                cursor="hand2",
+            )
+            freeze_btn.pack(side="right", padx=(3, 0))
+            self._freeze_btn = freeze_btn
+
+            copy_all_btn = tk.Button(
+                head,
+                text="Copy",
+                command=self._copy_active_ui,
+                bg="#1e293b",
+                fg="#e2e8f0",
+                activebackground="#0284c7",
+                relief="flat",
+                bd=0,
+                padx=5,
+                pady=1,
+                font=("Consolas", 7, "bold"),
+                cursor="hand2",
+            )
+            copy_all_btn.pack(side="right", padx=(3, 0))
+            self._copy_all_btn = copy_all_btn
+
+            mode_btn = tk.Button(
+                head,
+                text="Full",
+                command=self._toggle_mode_ui,
+                bg="#1e293b",
+                fg="#bae6fd",
+                activebackground="#0e7490",
+                relief="flat",
+                bd=0,
+                padx=5,
+                pady=1,
+                font=("Consolas", 7, "bold"),
+                cursor="hand2",
+            )
+            mode_btn.pack(side="right", padx=(3, 0))
+            self._mode_btn = mode_btn
+
+            tabs_frame = tk.Frame(inner, bg="#0b1021")
+            tabs_frame.pack(fill="x", pady=(0, 3))
+            self._tabs_frame = tabs_frame
 
             self._q_var = tk.StringVar(value="Q: Listening silently...")
             self._c_var = tk.StringVar(value="")
@@ -684,7 +849,9 @@ class MeetOverlay:
                 if self._visible and sys.platform == "win32":
                     try:
                         u32 = ctypes.windll.user32
-                        if (u32.GetAsyncKeyState(_VK_CONTROL) & 0x8000) and (u32.GetAsyncKeyState(_VK_MENU) & 0x8000) and (u32.GetAsyncKeyState(_VK_C) & 0x8000):
+                        ctrl_down = bool(u32.GetAsyncKeyState(_VK_CONTROL) & 0x8000)
+                        alt_down = bool(u32.GetAsyncKeyState(_VK_MENU) & 0x8000)
+                        if ctrl_down and alt_down and (u32.GetAsyncKeyState(_VK_C) & 0x8000):
                             now = time.time()
                             if now - self._last_hotkey_ts > 0.6:
                                 self._last_hotkey_ts = now
@@ -692,6 +859,13 @@ class MeetOverlay:
                                 self._apply_win32_styles(self._hwnd, clickthrough=self._clickthrough)
                                 self._sync_labels()
                                 self._emit_status("meet_overlay_status")
+                        if ctrl_down and alt_down and (u32.GetAsyncKeyState(_VK_A) & 0x8000):
+                            now = time.time()
+                            if now - self._last_ans_hotkey_ts > 1.2:
+                                self._last_ans_hotkey_ts = now
+                                event_bus.log("INFO", "meet_overlay", "Ctrl+Alt+A triggered: Answer Now / Re-read Screen")
+                                if self._on_answer_now is not None:
+                                    threading.Thread(target=self._on_answer_now, daemon=True, name="meet-answer-now").start()
                     except Exception:
                         pass
 
@@ -766,8 +940,12 @@ class MeetOverlay:
             self._canvas = None
             self._content_frame = None
             self._canvas_win = None
+            self._tabs_frame = None
             self._c_var = None
             self._ct_btn = None
+            self._mode_btn = None
+            self._freeze_btn = None
+            self._copy_all_btn = None
             with self._lock:
                 self._visible = False
                 self._hwnd = 0
@@ -799,8 +977,29 @@ class MeetOverlay:
             time.sleep(0.1)
         return {"ok": True, "clickthrough": self._clickthrough, **self.get_status()}
 
+    def set_display_mode(self, mode: str) -> Dict[str, Any]:
+        norm = "cues" if str(mode or "").lower() == "cues" else "full"
+        with self._lock:
+            self._display_mode = norm
+        if self._thread is not None and self._thread.is_alive():
+            self._cmd_queue.put(("update", "mode"))
+        return {"ok": True, "display_mode": norm}
+
+    def set_frozen(self, frozen: bool) -> Dict[str, Any]:
+        val = bool(frozen)
+        with self._lock:
+            self._frozen = val
+        if self._thread is not None and self._thread.is_alive():
+            self._cmd_queue.put(("update", "freeze"))
+        return {"ok": True, "frozen": val}
+
+    def get_active_copy_text(self) -> str:
+        return self._compose_body_string()
+
     def update_question(self, question: str) -> None:
         with self._lock:
+            if self._frozen:
+                return
             self._last_question = (question or "").strip()
             self._last_direct = "Searching facts silently..."
             self._last_full_text = ""
@@ -811,6 +1010,14 @@ class MeetOverlay:
 
     def update_answer(self, entry: Dict[str, Any]) -> None:
         with self._lock:
+            self._history.append(dict(entry))
+            if len(self._history) > 5:
+                self._history = self._history[-5:]
+            if self._frozen:
+                if self._thread is not None and self._thread.is_alive():
+                    self._cmd_queue.put(("update", "tab"))
+                return
+            self._active_idx = len(self._history) - 1
             self._last_question = str(entry.get("question") or self._last_question)
             self._last_direct = str(entry.get("direct_answer") or "")
             self._last_full_text = str(entry.get("full_text") or "").strip()

@@ -562,3 +562,17 @@ pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
 [16:45:44] [INFO] [music_engine] Music engine shut down cleanly.
 [16:45:46] [INFO] [wake_listener] Wake listener stopped cleanly.
 [16:45:47] [INFO] [audio_engine] Audio engine shut down cleanly.
+pygame-ce 2.5.8 (SDL 2.32.10, Python 3.14.7)
+[2027-01-01 20:19:47] Launching N.O.V.A. (exe=C:\Users\Yash Tiwari\AppData\Local\Programs\Python\Python314\pythonw.exe, cwd=C:\Users\Yash Tiwari\Desktop\NOVA)
+[Scheduler] N.O.V.A. Alert & Timer Engine daemon online.
+[20:19:49] [INFO] [wake_listener] Wake listener online (wake_mode=ON, mic=default [1] Microphone Array (Intel® Smart, buffer=2.5s, pause=3s, non_speaking=1.2s, phrase_limit=22s, session=600s).
+[20:19:49] [INFO] [nova_server] All Nova subsystems online.
+
+[*] N.O.V.A. HUD Backend online at http://127.0.0.1:8765
+[*] Press Ctrl+C or click Shutdown in the HUD to exit cleanly.
+
+[20:19:53] [INFO] [nova_server] Startup greeting dispatched (speak=True): Good evening, Boss. How is your day going?
+[20:20:03] [INFO] [nova_server] Initiating graceful Nova shutdown...
+[20:20:03] [INFO] [music_engine] Music engine shut down cleanly.
+[20:20:06] [INFO] [wake_listener] Wake listener stopped cleanly.
+[20:20:06] [INFO] [audio_engine] Audio engine shut down cleanly.

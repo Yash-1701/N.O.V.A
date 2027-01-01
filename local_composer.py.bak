@@ -605,7 +605,7 @@ def compose_doc_markdown(
     *,
     target_pages: int = 2,
 ) -> Tuple[str, str, List[Dict[str, str]]]:
-    title = str(bundle.get("title") or bundle.get("query") or "NOVA Report").strip()
+    title = str(bundle.get("title") or bundle.get("query") or "Report").strip()
     direct = str(bundle.get("direct_answer") or "").strip()
     facts = _dedupe_strings(list(bundle.get("facts") or []))
     definitions = list(bundle.get("definitions") or [])

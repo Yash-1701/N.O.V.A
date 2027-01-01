@@ -27,6 +27,7 @@ from doc_formatter import (
     build_letter_docx,
     build_report_docx,
     detect_doc_subtype,
+    resolve_author,
 )
 from broadcast_intercom import execute_broadcast
 from capture_controller import capture_controller
@@ -1283,19 +1284,20 @@ class AgentRouter:
         elif platform_key == "word":
             doc_subtype = detect_doc_subtype(user_prompt) or "report"
             if is_local_compose_only() and not is_script and doc_subtype in ("report", "essay", "letter"):
-                event_bus.set_state("thinking", f"Gathering facts for {doc_subtype}...")
-                bundle = self._retrieve_research_bundle(
+                req_pages = target_pages or (3 if doc_subtype == "essay" else (1 if doc_subtype == "letter" else 5))
+                author_name = resolve_author(user_prompt)
+                event_bus.set_state("thinking", f"Researching {doc_subtype} (~{req_pages} pages)...")
+                bundle = self._retrieve_multi_angle_bundle(
                     user_prompt,
-                    use_grounding=True,
-                    doc_mode=(doc_subtype == "report"),
-                    target_pages=max(3, target_pages) if doc_subtype == "report" else 2,
+                    doc_subtype=doc_subtype,
+                    target_pages=req_pages,
                     req_id=req_id,
                     cancel_evt=cancel_evt,
                 )
                 if bundle.get("cancelled"):
                     return "", "cancelled"
                 if doc_subtype == "essay":
-                    deliv = build_essay_docx(bundle, output_dir=out_dir, launch=want_launch)
+                    deliv = build_essay_docx(bundle, author=author_name, target_pages=req_pages, output_dir=out_dir, launch=want_launch)
                 elif doc_subtype == "letter":
                     raw_paras = [str(bundle.get("direct_answer") or "")] + [str(f) for f in (bundle.get("facts") or [])[:4]]
                     deliv = build_letter_docx(
@@ -1303,11 +1305,12 @@ class AgentRouter:
                         str(bundle.get("title") or user_prompt),
                         "Dear Sir/Madam,",
                         [p for p in raw_paras if p.strip()],
+                        author=author_name,
                         output_dir=out_dir,
                         launch=want_launch,
                     )
                 else:
-                    deliv = build_report_docx(bundle, output_dir=out_dir, launch=want_launch)
+                    deliv = build_report_docx(bundle, author=author_name, target_pages=req_pages, output_dir=out_dir, launch=want_launch)
                 deliv["pipeline_tag"] = PIPELINE_TAG
                 used_model = f"{bundle.get('retrieval_source', 'research')}+{doc_subtype}_local"
             elif target_pages > 3:
@@ -3121,6 +3124,161 @@ class AgentRouter:
             r"^(?:what\s+is|what\s+are|what's|who\s+is|who\s+was|who\s+are|when\s+did|when\s+was|when\s+is|where\s+is|where\s+are|why\s+is|why\s+do|why\s+does|how\s+does|how\s+do|how\s+many|define|explain|tell\s+me\s+about|facts\s+about|difference\s+between|compare|history\s+of|overview\s+of)\b",
             low,
         )) or low.endswith("?")
+
+    def _extract_topic_core(self, user_prompt: str) -> str:
+        t = re.sub(
+            r"(?i)^(?:please\s+)?(?:write|create|make|prepare|draft|generate)\s+(?:an?\s+|around\s+|about\s+)?(?:\d+\s*-?\s*(?:pages?|pgs?)\s+)?(?:research\s+|analysis\s+|formal\s+)?(?:report|essay|article|letter|analysis|document)\s+(?:on|about|for|regarding)\s+",
+            "",
+            (user_prompt or "").strip(),
+        )
+        t = re.sub(r"(?i)\b(?:no\s+author|without\s+author|author\s*[:=]\s*[A-Za-z .'-]+|save\s+(?:it\s+)?(?:on|to)\s+desktop)\b", "", t)
+        return re.sub(r"\s+", " ", t).strip(" .!?") or (user_prompt or "").strip()
+
+    def _retrieve_multi_angle_bundle(
+        self,
+        user_prompt: str,
+        *,
+        doc_subtype: str = "report",
+        target_pages: int = 5,
+        req_id: Optional[int] = None,
+        cancel_evt: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        topic = self._extract_topic_core(user_prompt)
+        if doc_subtype == "letter" or target_pages <= 2:
+            return self._retrieve_research_bundle(user_prompt, use_grounding=True, doc_mode=(doc_subtype == "report"), target_pages=max(1, target_pages), req_id=req_id, cancel_evt=cancel_evt)
+
+        if doc_subtype == "essay":
+            if target_pages <= 3:
+                angles = [
+                    ("Origins & History", f"{topic}: founding, origin story, historical milestones, and early brand expansion (provide 10-12 detailed atomic facts)"),
+                    ("Product Evolution & Cultural Impact", f"{topic}: product variants, taste localization, advertising, household adoption, and cultural significance (provide 10-12 detailed atomic facts)"),
+                    ("Quality, Controversies & Safety", f"{topic}: regulatory scrutiny, food safety debates, recalls, compliance reforms, and consumer trust recovery (provide 10-12 detailed atomic facts)"),
+                    ("Modern Market & Future Outlook", f"{topic}: competitive landscape, health trends, sustainability, pricing strategy, and long-term outlook (provide 10-12 detailed atomic facts)"),
+                ]
+            else:
+                angles = [
+                    ("Origins & Background", f"{topic}: origins, historical milestones, and evolution (10-12 detailed facts)"),
+                    ("Social & Market Impact", f"{topic}: cultural impact, consumer adoption, and regional presence (10-12 detailed facts)"),
+                    ("Supply Chain & Strategy", f"{topic}: manufacturing, distribution, pricing, and marketing strategy (10-12 detailed facts)"),
+                    ("Controversies & Challenges", f"{topic}: regulatory issues, criticisms, risks, and recovery (10-12 detailed facts)"),
+                    ("Innovation & Sustainability", f"{topic}: product innovation, nutrition, and sustainability efforts (10-12 detailed facts)"),
+                    ("Modern Outlook", f"{topic}: competitive pressures and future outlook (10-12 detailed facts)"),
+                ]
+        elif target_pages <= 4:
+            angles = [
+                ("Overview & History", f"{topic}: origins, history, key milestones, dates, and brand overview"),
+                ("Market & Operations", f"{topic}: product portfolio, market position, quantitative metrics, and challenges"),
+            ]
+        elif target_pages <= 12:
+            angles = [
+                ("History & Evolution", f"{topic}: origins, founding, evolution, and dated historical milestones"),
+                ("Product Portfolio & Market Share", f"{topic}: product lineup, variants, market share, pricing, and consumer demographics"),
+                ("Supply Chain & Operations", f"{topic}: manufacturing, ingredients, sourcing, distribution network, and regional strategy"),
+                ("Regulations, Controversies & Recovery", f"{topic}: regulatory scrutiny, quality incidents, crises, recalls, and recovery strategies"),
+                ("Competitive Landscape & Financials", f"{topic}: major competitors, revenue/sales metrics, SWOT strengths and risks, and future outlook"),
+            ]
+        else:
+            angles = [
+                ("Literature & Background", f"{topic}: foundational background, industry context, and historical origins"),
+                ("Historical Evolution", f"{topic}: comprehensive chronological milestones and strategic turning points"),
+                ("Product Portfolio & Positioning", f"{topic}: product categories, variants, branding, pricing, and segmentation"),
+                ("Regional Case Studies", f"{topic}: regional performance, localization strategy, and market adaptation"),
+                ("Supply Chain & Manufacturing", f"{topic}: production footprint, sourcing, logistics, and quality controls"),
+                ("Regulatory & Risk Analysis", f"{topic}: compliance, food/safety regulations, controversies, and crisis management"),
+                ("Competitive Benchmarking", f"{topic}: competitor comparison, market share figures, and financial indicators"),
+                ("Future Outlook & Recommendations", f"{topic}: sustainability, emerging trends, challenges, and strategic outlook"),
+            ]
+
+        merged: Dict[str, Any] = {
+            "title": topic.title() if topic.islower() else topic,
+            "query": user_prompt,
+            "direct_answer": "",
+            "facts": [],
+            "definitions": [],
+            "metrics": [],
+            "entities": [],
+            "dates": [],
+            "sections": [],
+            "sources": [],
+            "retrieval_source": "multi_angle_research",
+            "cache_hit": False,
+        }
+        seen_facts = set()
+        seen_dates = set()
+        seen_metrics = set()
+        seen_src = set()
+
+        total_angles = len(angles)
+        for idx, (sec_heading, angle_q) in enumerate(angles, start=1):
+            if self._is_request_stale(req_id, cancel_evt):
+                return {"cancelled": True}
+            event_bus.set_state("thinking", f"Researching angle {idx}/{total_angles}: {sec_heading}...")
+            event_bus.emit("deliverable_progress", {
+                "step": idx,
+                "total": total_angles,
+                "label": f"Researching {idx}/{total_angles}: {sec_heading}",
+                "platform_label": "Microsoft Word",
+            })
+            sub_bundle = self._retrieve_research_bundle(
+                angle_q,
+                use_grounding=True,
+                doc_mode=True,
+                target_pages=max(3, min(8, round(target_pages / max(1, total_angles)) + 2)),
+                req_id=req_id,
+                cancel_evt=cancel_evt,
+            )
+            if sub_bundle.get("cancelled"):
+                return {"cancelled": True}
+            if not merged["direct_answer"] and sub_bundle.get("direct_answer"):
+                merged["direct_answer"] = str(sub_bundle["direct_answer"])
+            if sub_bundle.get("retrieval_source"):
+                merged["retrieval_source"] = str(sub_bundle["retrieval_source"])
+
+            sec_bullets: List[str] = []
+            for f in (sub_bundle.get("facts") or []):
+                fs = str(f).strip()
+                fk = re.sub(r"[^a-z0-9]+", " ", fs.lower()).strip()
+                if fs and fk and fk not in seen_facts:
+                    seen_facts.add(fk)
+                    merged["facts"].append(fs)
+                    sec_bullets.append(fs)
+
+            for s in (sub_bundle.get("sections") or []):
+                for bf in (s.get("bullets") or []):
+                    bs = str(bf).strip()
+                    bk = re.sub(r"[^a-z0-9]+", " ", bs.lower()).strip()
+                    if bs and bk and bk not in seen_facts:
+                        seen_facts.add(bk)
+                        merged["facts"].append(bs)
+                        sec_bullets.append(bs)
+
+            for d in (sub_bundle.get("dates") or []):
+                dk = f"{d.get('date', '')}::{d.get('event', '')}".lower()
+                if dk not in seen_dates and d.get("date") and d.get("event"):
+                    seen_dates.add(dk)
+                    merged["dates"].append(d)
+
+            for m in (sub_bundle.get("metrics") or []):
+                mk = f"{m.get('label', '')}::{m.get('value', '')}".lower()
+                if mk not in seen_metrics and m.get("label") and m.get("value"):
+                    seen_metrics.add(mk)
+                    merged["metrics"].append(m)
+
+            for src in (sub_bundle.get("sources") or []):
+                sk = str(src.get("url") or src.get("title") or "").lower()
+                if sk and sk not in seen_src:
+                    seen_src.add(sk)
+                    merged["sources"].append(src)
+
+            sub_tables = [s.get("table") for s in (sub_bundle.get("sections") or []) if isinstance(s.get("table"), dict) and s.get("table", {}).get("headers") and s.get("table", {}).get("rows")]
+            merged["sections"].append({
+                "heading": sec_heading,
+                "bullets": sec_bullets,
+                "callout": str(sub_bundle.get("direct_answer") or "") if idx > 1 else "",
+                "table": sub_tables[0] if sub_tables else None,
+            })
+
+        return merged
 
     def _retrieve_research_bundle(
         self,
